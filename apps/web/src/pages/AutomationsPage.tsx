@@ -1,11 +1,17 @@
 import {
   AUTOMATION_TRIGGER_TYPES,
   type AutomationTriggerType,
-} from '@cafepulse/shared';
+} from '@cafepulse/shared/constants';
 import { Play, Plus, Power, Workflow, X } from 'lucide-react';
 import React, { useCallback, useEffect, useState } from 'react';
+import { PageSkeleton } from '../components/PageSkeleton';
 import { apiRequest } from '../lib/api';
 import { useAuth } from '../lib/auth';
+import {
+  fetchWithCache,
+  getCachedQueryData,
+  invalidateRestaurantCache,
+} from '../lib/cache';
 
 interface AutomationRuleItem {
   id: string;
@@ -51,10 +57,24 @@ const TRIGGER_LABELS: Record<AutomationTriggerType, { title: string; desc: strin
 
 export function AutomationsPage() {
   const { activeRestaurant, token } = useAuth();
-  const [rules, setRules] = useState<AutomationRuleItem[]>([]);
-  const [executions, setExecutions] = useState<ExecutionItem[]>([]);
-  const [templates, setTemplates] = useState<TemplateOption[]>([]);
-  const [loading, setLoading] = useState(true);
+  const restaurantId = activeRestaurant?.id;
+  const cachedAuto = restaurantId
+    ? getCachedQueryData<{ rules: AutomationRuleItem[]; recentExecutions: ExecutionItem[] }>(
+        `r:${restaurantId}:automations`,
+      )?.data
+    : undefined;
+  const cachedTpls = restaurantId
+    ? getCachedQueryData<{ templates: TemplateOption[] }>(
+        `r:${restaurantId}:whatsapp-templates`,
+      )?.data.templates
+    : undefined;
+
+  const [rules, setRules] = useState<AutomationRuleItem[]>(() => cachedAuto?.rules ?? []);
+  const [executions, setExecutions] = useState<ExecutionItem[]>(
+    () => cachedAuto?.recentExecutions ?? [],
+  );
+  const [templates, setTemplates] = useState<TemplateOption[]>(() => cachedTpls ?? []);
+  const [loading, setLoading] = useState(() => !cachedAuto);
   const [running, setRunning] = useState(false);
   const [showCreate, setShowCreate] = useState(false);
 
@@ -67,30 +87,44 @@ export function AutomationsPage() {
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
-  const loadData = useCallback(async () => {
-    if (!activeRestaurant || !token) return;
-    setLoading(true);
-    try {
-      const [autoRes, tplRes] = await Promise.all([
-        apiRequest<{ rules: AutomationRuleItem[]; recentExecutions: ExecutionItem[] }>(
-          `/api/v1/restaurants/${activeRestaurant.id}/automations`,
-          { token },
-        ),
-        apiRequest<{ templates: TemplateOption[] }>(
-          `/api/v1/restaurants/${activeRestaurant.id}/whatsapp/templates`,
-          { token },
-        ),
-      ]);
-      setRules(autoRes.rules);
-      setExecutions(autoRes.recentExecutions);
-      setTemplates(tplRes.templates);
-      if (tplRes.templates.length > 0 && !templateId) {
-        setTemplateId(tplRes.templates[0]!.id);
+  const loadData = useCallback(
+    async (force = false) => {
+      if (!activeRestaurant || !token) return;
+      const rid = activeRestaurant.id;
+      if (!getCachedQueryData(`r:${rid}:automations`)) setLoading(true);
+      try {
+        const [autoRes, tplRes] = await Promise.all([
+          fetchWithCache(
+            `r:${rid}:automations`,
+            () =>
+              apiRequest<{ rules: AutomationRuleItem[]; recentExecutions: ExecutionItem[] }>(
+                `/api/v1/restaurants/${rid}/automations`,
+                { token },
+              ),
+            { force, staleTimeMs: 30_000 },
+          ),
+          fetchWithCache(
+            `r:${rid}:whatsapp-templates`,
+            () =>
+              apiRequest<{ templates: TemplateOption[] }>(
+                `/api/v1/restaurants/${rid}/whatsapp/templates`,
+                { token },
+              ),
+            { force, staleTimeMs: 60_000 },
+          ),
+        ]);
+        setRules(autoRes.rules);
+        setExecutions(autoRes.recentExecutions);
+        setTemplates(tplRes.templates);
+        if (tplRes.templates.length > 0 && !templateId) {
+          setTemplateId(tplRes.templates[0]!.id);
+        }
+      } finally {
+        setLoading(false);
       }
-    } finally {
-      setLoading(false);
-    }
-  }, [activeRestaurant, token, templateId]);
+    },
+    [activeRestaurant, token, templateId],
+  );
 
   useEffect(() => {
     void loadData();
@@ -134,7 +168,8 @@ export function AutomationsPage() {
       setShowCreate(false);
       setName('');
       setStatusMsg('Automation rule created.');
-      await loadData();
+      invalidateRestaurantCache(activeRestaurant.id);
+      await loadData(true);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to create automation');
     }
@@ -147,7 +182,8 @@ export function AutomationsPage() {
       token,
       body: { isActive: !rule.isActive },
     });
-    await loadData();
+    invalidateRestaurantCache(activeRestaurant.id);
+    await loadData(true);
   }
 
   async function handleRunNow() {
@@ -167,7 +203,8 @@ export function AutomationsPage() {
       setStatusMsg(
         `Evaluated ${res.rulesEvaluated} active rules: ${res.triggeredCount} queued/sent, ${res.skippedCooldownCount} protected by cooldown cap.`,
       );
-      await loadData();
+      invalidateRestaurantCache(activeRestaurant.id);
+      await loadData(true);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to evaluate automations');
     } finally {
@@ -221,7 +258,7 @@ export function AutomationsPage() {
       )}
 
       {loading ? (
-        <div className="text-sm text-[#7B6859]">Loading automation workflows...</div>
+        <PageSkeleton cards={0} rows={4} />
       ) : rules.length === 0 ? (
         <div className="rounded-2xl border border-[#E8DFD3] bg-white p-10 text-center space-y-2">
           <Workflow className="h-8 w-8 text-[#B45309] mx-auto" />

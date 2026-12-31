@@ -1,22 +1,21 @@
 import { Layers } from 'lucide-react';
-import { useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
+import { PageSkeleton } from '../components/PageSkeleton';
 import { apiRequest } from '../lib/api';
 import { useAuth } from '../lib/auth';
+import { useCachedQuery } from '../lib/cache';
 import type { DashboardPayload } from './OverviewPage';
 
 export function SegmentsPage() {
   const { activeRestaurant, token } = useAuth();
-  const [segments, setSegments] = useState<DashboardPayload['segments']>([]);
-  const [loading, setLoading] = useState(true);
+  const restaurantId = activeRestaurant?.id;
 
-  useEffect(() => {
-    if (!activeRestaurant || !token) return;
-    setLoading(true);
-    apiRequest<DashboardPayload>(`/api/v1/restaurants/${activeRestaurant.id}/dashboard`, { token })
-      .then((res) => setSegments(res.segments))
-      .finally(() => setLoading(false));
-  }, [activeRestaurant, token]);
+  const { data, loading } = useCachedQuery<DashboardPayload>(
+    restaurantId ? `r:${restaurantId}:dashboard` : null,
+    () => apiRequest<DashboardPayload>(`/api/v1/restaurants/${restaurantId}/dashboard`, { token }),
+    { enabled: Boolean(restaurantId && token), staleTimeMs: 30_000 },
+  );
+  const segments = data?.segments ?? [];
 
   return (
     <div className="space-y-6">
@@ -28,8 +27,8 @@ export function SegmentsPage() {
         </p>
       </div>
 
-      {loading ? (
-        <div className="text-sm text-[#7B6859]">Loading segments...</div>
+      {loading && segments.length === 0 ? (
+        <PageSkeleton cards={0} rows={5} />
       ) : (
         <div className="grid md:grid-cols-2 gap-4">
           {segments.map((segment) => (

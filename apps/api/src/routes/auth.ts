@@ -10,6 +10,7 @@ import { requireAuth } from '../middleware/auth.js';
 export const authRouter = Router();
 
 authRouter.get('/config', (_req, res) => {
+  res.setHeader('Cache-Control', 'public, max-age=300, stale-while-revalidate=600');
   res.json({
     authMode: env.AUTH_MODE,
     whatsappProviderMode: env.WHATSAPP_PROVIDER_MODE,
@@ -142,70 +143,73 @@ authRouter.get(
     const authUser = req.authUser!;
 
     const data = await withRlsContext(authUser.id, async (client) => {
-      const profileRes = await client.query<{
-        id: string;
-        email: string;
-        full_name: string | null;
-        is_platform_admin: boolean;
-      }>(
-        `
-        SELECT id, email, full_name, is_platform_admin
-        FROM public.profiles
-        WHERE id = $1
-        LIMIT 1
-        `,
-        [authUser.id],
-      );
-
-      const membershipsRes = await client.query<{
-        restaurant_id: string;
-        role: string;
-        name: string;
-        slug: string;
-        cafe_type: string;
-        currency_code: string;
-        default_country_code: string;
-        timezone: string;
-        analytics_scope: string;
+      const resMe = await client.query<{
+        profile: {
+          id: string;
+          email: string;
+          fullName: string | null;
+          isPlatformAdmin: boolean;
+        } | null;
+        restaurants: Array<{
+          id: string;
+          role: string;
+          name: string;
+          slug: string;
+          cafeType: string;
+          currencyCode: string;
+          defaultCountryCode: string;
+          timezone: string;
+          analyticsScope: string;
+        }>;
       }>(
         `
         SELECT
-          rm.restaurant_id,
-          rm.role,
-          r.name,
-          r.slug,
-          r.cafe_type,
-          r.currency_code,
-          r.default_country_code,
-          r.timezone,
-          r.analytics_scope
-        FROM public.restaurant_members rm
-        JOIN public.restaurants r ON r.id = rm.restaurant_id
-        WHERE rm.user_id = $1
-        ORDER BY r.created_at ASC
+          (
+            SELECT json_build_object(
+              'id', p.id,
+              'email', p.email,
+              'fullName', p.full_name,
+              'isPlatformAdmin', p.is_platform_admin
+            )
+            FROM public.profiles p
+            WHERE p.id = $1
+            LIMIT 1
+          ) AS profile,
+          coalesce(
+            (
+              SELECT json_agg(
+                json_build_object(
+                  'id', rm.restaurant_id,
+                  'role', rm.role,
+                  'name', r.name,
+                  'slug', r.slug,
+                  'cafeType', r.cafe_type,
+                  'currencyCode', trim(r.currency_code),
+                  'defaultCountryCode', r.default_country_code,
+                  'timezone', r.timezone,
+                  'analyticsScope', r.analytics_scope
+                )
+                ORDER BY r.created_at ASC
+              )
+              FROM public.restaurant_members rm
+              JOIN public.restaurants r ON r.id = rm.restaurant_id
+              WHERE rm.user_id = $1
+            ),
+            '[]'::json
+          ) AS restaurants
         `,
         [authUser.id],
       );
 
-      const profile = profileRes.rows[0];
+      const row = resMe.rows[0];
       return {
         user: {
           id: authUser.id,
-          email: profile?.email ?? authUser.email,
-          fullName: profile?.full_name ?? authUser.fullName ?? null,
-          isPlatformAdmin: profile?.is_platform_admin ?? false,
+          email: row?.profile?.email ?? authUser.email,
+          fullName: row?.profile?.fullName ?? authUser.fullName ?? null,
+          isPlatformAdmin: row?.profile?.isPlatformAdmin ?? false,
         },
-        restaurants: membershipsRes.rows.map((row) => ({
-          id: row.restaurant_id,
-          role: row.role,
-          name: row.name,
-          slug: row.slug,
-          cafeType: row.cafe_type,
-          currencyCode: row.currency_code.trim(),
-          defaultCountryCode: row.default_country_code,
-          timezone: row.timezone,
-          analyticsScope: row.analytics_scope,
-        })),
+        restaurants: row?.restaurants ?? [],
       };
     });
 

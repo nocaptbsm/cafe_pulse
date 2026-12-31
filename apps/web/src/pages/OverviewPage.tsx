@@ -1,8 +1,9 @@
 import { CheckCircle2, Circle, Info, Layers, MessageSquare, ShieldAlert, Users } from 'lucide-react';
-import { useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
+import { PageSkeleton } from '../components/PageSkeleton';
 import { apiRequest } from '../lib/api';
 import { useAuth } from '../lib/auth';
+import { useCachedQuery } from '../lib/cache';
 
 export interface DashboardPayload {
   restaurant: {
@@ -67,36 +68,19 @@ export interface DashboardPayload {
 
 export function OverviewPage() {
   const { activeRestaurant, token } = useAuth();
-  const [data, setData] = useState<DashboardPayload | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
+  const restaurantId = activeRestaurant?.id;
 
-  useEffect(() => {
-    if (!activeRestaurant || !token) return;
-    let cancelled = false;
-    setLoading(true);
-    setError(null);
+  const { data, loading, error } = useCachedQuery<DashboardPayload>(
+    restaurantId ? `r:${restaurantId}:dashboard` : null,
+    () =>
+      apiRequest<DashboardPayload>(`/api/v1/restaurants/${restaurantId}/dashboard`, {
+        token,
+      }),
+    { enabled: Boolean(restaurantId && token), staleTimeMs: 30_000 },
+  );
 
-    apiRequest<DashboardPayload>(`/api/v1/restaurants/${activeRestaurant.id}/dashboard`, {
-      token,
-    })
-      .then((res) => {
-        if (!cancelled) setData(res);
-      })
-      .catch((err) => {
-        if (!cancelled) setError(err instanceof Error ? err.message : 'Failed to load dashboard');
-      })
-      .finally(() => {
-        if (!cancelled) setLoading(false);
-      });
-
-    return () => {
-      cancelled = true;
-    };
-  }, [activeRestaurant, token]);
-
-  if (loading) {
-    return <div className="text-sm text-[#7B6859]">Loading workspace overview...</div>;
+  if (loading && !data) {
+    return <PageSkeleton cards={4} rows={5} />;
   }
 
   if (error || !data) {

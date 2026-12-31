@@ -1,187 +1,237 @@
+import type { RestaurantRole } from '@cafepulse/shared';
 import { Router } from 'express';
 import { withRlsContext } from '../db/pool.js';
 import { asyncHandler } from '../lib/errors.js';
 import { requireAuth } from '../middleware/auth.js';
-import { requireRestaurantMember } from '../middleware/tenant.js';
+import { assertTenantRole, parseTenantRestaurantId } from '../middleware/tenant.js';
 
 export const dashboardRouter = Router({ mergeParams: true });
 
 dashboardRouter.get(
   '/',
   requireAuth,
-  requireRestaurantMember(),
   asyncHandler(async (req, res) => {
-    const { restaurantId, role } = req.tenant!;
+    const restaurantId = parseTenantRestaurantId(req);
     const userId = req.authUser!.id;
 
     const payload = await withRlsContext(userId, async (client) => {
-      const restRes = await client.query<{
-        id: string;
-        name: string;
-        cafe_type: string;
-        currency_code: string;
-        default_country_code: string;
-        timezone: string;
-        analytics_scope: string;
-        subscription_tier: string;
-        messaging_cooldown_hours: number;
+      const result = await client.query<{
+        member_role: RestaurantRole | null;
+        restaurant_row: {
+          id: string;
+          name: string;
+          cafe_type: string;
+          currency_code: string;
+          default_country_code: string;
+          timezone: string;
+          analytics_scope: string;
+          subscription_tier: string;
+          messaging_cooldown_hours: number;
+        } | null;
+        customer_counts: {
+          total: number;
+          opted_in: number;
+          pending: number;
+          opted_out: number;
+        };
+        order_counts: {
+          total_orders: number;
+          total_revenue: number;
+        };
+        total_campaigns: number;
+        active_automations: number;
+        whatsapp_row: {
+          connection_status: string;
+          provider_mode: string;
+          display_phone_number: string | null;
+        } | null;
+        segments: Array<{
+          id: string;
+          key: string;
+          name: string;
+          description: string | null;
+          suggestedStrategy: string | null;
+          customerCount: number;
+        }>;
+        recent_imports: Array<{
+          id: string;
+          fileName: string;
+          datasetType: string;
+          status: string;
+          totalRows: number;
+          importedCustomersCount: number;
+          importedOrdersCount: number;
+          createdAt: string;
+        }>;
+        top_items: Array<{
+          itemName: string;
+          totalQuantity: number;
+          orderMentions: number;
+        }>;
       }>(
         `
+        WITH membership AS (
+          SELECT role
+          FROM public.restaurant_members
+          WHERE restaurant_id = $1 AND user_id = $2
+          LIMIT 1
+        ),
+        rest AS (
+          SELECT
+            id,
+            name,
+            cafe_type,
+            trim(currency_code) AS currency_code,
+            default_country_code,
+            timezone,
+            analytics_scope,
+            subscription_tier,
+            messaging_cooldown_hours
+          FROM public.restaurants
+          WHERE id = $1
+          LIMIT 1
+        ),
+        c_counts AS (
+          SELECT
+            count(*)::int AS total,
+            count(*) FILTER (WHERE consent_status = 'opted_in')::int AS opted_in,
+            count(*) FILTER (WHERE consent_status = 'pending')::int AS pending,
+            count(*) FILTER (WHERE consent_status = 'opted_out')::int AS opted_out
+          FROM public.customers
+          WHERE restaurant_id = $1
+        ),
+        o_counts AS (
+          SELECT
+            count(*)::int AS total_orders,
+            coalesce(sum(order_amount), 0)::float8 AS total_revenue
+          FROM public.orders
+          WHERE restaurant_id = $1
+        ),
+        camp_counts AS (
+          SELECT count(*)::int AS total_campaigns
+          FROM public.campaigns
+          WHERE restaurant_id = $1
+        ),
+        auto_counts AS (
+          SELECT count(*)::int AS active_automations
+          FROM public.automation_rules
+          WHERE restaurant_id = $1 AND is_active = true
+        ),
+        wa AS (
+          SELECT connection_status, provider_mode, display_phone_number
+          FROM public.whatsapp_accounts
+          WHERE restaurant_id = $1
+          LIMIT 1
+        ),
+        segs AS (
+          SELECT coalesce(
+            json_agg(
+              json_build_object(
+                'id', id,
+                'key', key,
+                'name', name,
+                'description', description,
+                'suggestedStrategy', suggested_strategy,
+                'customerCount', customer_count
+              )
+              ORDER BY is_system DESC, created_at ASC
+            ),
+            '[]'::json
+          ) AS items
+          FROM public.customer_segments
+          WHERE restaurant_id = $1
+        ),
+        rec_imp AS (
+          SELECT coalesce(
+            json_agg(
+              json_build_object(
+                'id', sub.id,
+                'fileName', sub.file_name,
+                'datasetType', sub.dataset_type,
+                'status', sub.status,
+                'totalRows', sub.total_rows,
+                'importedCustomersCount', sub.imported_customers_count,
+                'importedOrdersCount', sub.imported_orders_count,
+                'createdAt', sub.created_at
+              )
+              ORDER BY sub.created_at DESC
+            ),
+            '[]'::json
+          ) AS items
+          FROM (
+            SELECT
+              id,
+              file_name,
+              dataset_type,
+              status,
+              total_rows,
+              imported_customers_count,
+              imported_orders_count,
+              created_at
+            FROM public.import_batches
+            WHERE restaurant_id = $1
+            ORDER BY created_at DESC
+            LIMIT 5
+          ) sub
+        ),
+        top_it AS (
+          SELECT coalesce(
+            json_agg(
+              json_build_object(
+                'itemName', sub.item_name,
+                'totalQuantity', sub.total_qty,
+                'orderMentions', sub.order_mentions
+              )
+              ORDER BY sub.total_qty DESC
+            ),
+            '[]'::json
+          ) AS items
+          FROM (
+            SELECT
+              oi.item_name,
+              coalesce(sum(oi.quantity), 0)::float8 AS total_qty,
+              count(DISTINCT oi.order_id)::int AS order_mentions
+            FROM public.order_items oi
+            WHERE oi.restaurant_id = $1
+            GROUP BY oi.item_name
+            ORDER BY sum(oi.quantity) DESC
+            LIMIT 5
+          ) sub
+        )
         SELECT
-          id,
-          name,
-          cafe_type,
-          currency_code,
-          default_country_code,
-          timezone,
-          analytics_scope,
-          subscription_tier,
-          messaging_cooldown_hours
-        FROM public.restaurants
-        WHERE id = $1
-        LIMIT 1
+          (SELECT role FROM membership) AS member_role,
+          (SELECT row_to_json(rest) FROM rest) AS restaurant_row,
+          (SELECT row_to_json(c_counts) FROM c_counts) AS customer_counts,
+          (SELECT row_to_json(o_counts) FROM o_counts) AS order_counts,
+          (SELECT total_campaigns FROM camp_counts) AS total_campaigns,
+          (SELECT active_automations FROM auto_counts) AS active_automations,
+          (SELECT row_to_json(wa) FROM wa) AS whatsapp_row,
+          (SELECT items FROM segs) AS segments,
+          (SELECT items FROM rec_imp) AS recent_imports,
+          (SELECT items FROM top_it) AS top_items
         `,
-        [restaurantId],
+        [restaurantId, userId],
       );
 
-      const customerCountsRes = await client.query<{
-        total: string;
-        opted_in: string;
-        pending: string;
-        opted_out: string;
-      }>(
-        `
-        SELECT
-          count(*)::text AS total,
-          count(*) FILTER (WHERE consent_status = 'opted_in')::text AS opted_in,
-          count(*) FILTER (WHERE consent_status = 'pending')::text AS pending,
-          count(*) FILTER (WHERE consent_status = 'opted_out')::text AS opted_out
-        FROM public.customers
-        WHERE restaurant_id = $1
-        `,
-        [restaurantId],
-      );
+      const row = result.rows[0];
+      const role = assertTenantRole(row?.member_role);
+      const rest = row!.restaurant_row!;
+      const cCounts = row!.customer_counts;
+      const oCounts = row!.order_counts;
+      const wa = row!.whatsapp_row;
 
-      const orderCountsRes = await client.query<{ total_orders: string; total_revenue: string }>(
-        `
-        SELECT
-          count(*)::text AS total_orders,
-          coalesce(sum(order_amount), 0)::text AS total_revenue
-        FROM public.orders
-        WHERE restaurant_id = $1
-        `,
-        [restaurantId],
-      );
-
-      const campaignCountsRes = await client.query<{ total_campaigns: string }>(
-        `
-        SELECT count(*)::text AS total_campaigns
-        FROM public.campaigns
-        WHERE restaurant_id = $1
-        `,
-        [restaurantId],
-      );
-
-      const automationCountsRes = await client.query<{ active_automations: string }>(
-        `
-        SELECT count(*)::text AS active_automations
-        FROM public.automation_rules
-        WHERE restaurant_id = $1 AND is_active = true
-        `,
-        [restaurantId],
-      );
-
-      const whatsappRes = await client.query<{
-        connection_status: string;
-        provider_mode: string;
-        display_phone_number: string | null;
-      }>(
-        `
-        SELECT connection_status, provider_mode, display_phone_number
-        FROM public.whatsapp_accounts
-        WHERE restaurant_id = $1
-        LIMIT 1
-        `,
-        [restaurantId],
-      );
-
-      const segmentsRes = await client.query<{
-        id: string;
-        key: string;
-        name: string;
-        description: string | null;
-        suggested_strategy: string | null;
-        customer_count: number;
-      }>(
-        `
-        SELECT id, key, name, description, suggested_strategy, customer_count
-        FROM public.customer_segments
-        WHERE restaurant_id = $1
-        ORDER BY is_system DESC, created_at ASC
-        `,
-        [restaurantId],
-      );
-
-      const recentImportsRes = await client.query<{
-        id: string;
-        file_name: string;
-        dataset_type: string;
-        status: string;
-        total_rows: number;
-        imported_customers_count: number;
-        imported_orders_count: number;
-        created_at: string;
-      }>(
-        `
-        SELECT
-          id,
-          file_name,
-          dataset_type,
-          status,
-          total_rows,
-          imported_customers_count,
-          imported_orders_count,
-          created_at
-        FROM public.import_batches
-        WHERE restaurant_id = $1
-        ORDER BY created_at DESC
-        LIMIT 5
-        `,
-        [restaurantId],
-      );
-
-      const topItemsRes = await client.query<{ item_name: string; total_qty: string; order_mentions: string }>(
-        `
-        SELECT
-          oi.item_name,
-          coalesce(sum(oi.quantity), 0)::text AS total_qty,
-          count(DISTINCT oi.order_id)::text AS order_mentions
-        FROM public.order_items oi
-        WHERE oi.restaurant_id = $1
-        GROUP BY oi.item_name
-        ORDER BY sum(oi.quantity) DESC
-        LIMIT 5
-        `,
-        [restaurantId],
-      );
-
-      const rest = restRes.rows[0]!;
-      const cCounts = customerCountsRes.rows[0]!;
-      const oCounts = orderCountsRes.rows[0]!;
-      const wa = whatsappRes.rows[0];
-
-      const totalCustomers = Number(cCounts.total);
-      const totalOrders = Number(oCounts.total_orders);
-      const totalRevenue = Number(oCounts.total_revenue);
-      const totalCampaigns = Number(campaignCountsRes.rows[0]?.total_campaigns ?? '0');
-      const activeAutomations = Number(automationCountsRes.rows[0]?.active_automations ?? '0');
+      const totalCustomers = cCounts.total;
+      const totalOrders = oCounts.total_orders;
+      const totalRevenue = oCounts.total_revenue;
+      const totalCampaigns = row!.total_campaigns;
+      const activeAutomations = row!.active_automations;
 
       return {
         restaurant: {
           id: rest.id,
           name: rest.name,
           cafeType: rest.cafe_type,
-          currencyCode: rest.currency_code.trim(),
+          currencyCode: rest.currency_code,
           defaultCountryCode: rest.default_country_code,
           timezone: rest.timezone,
           analyticsScope: rest.analytics_scope,
@@ -191,9 +241,9 @@ dashboardRouter.get(
         },
         counts: {
           totalCustomers,
-          optedInCustomers: Number(cCounts.opted_in),
-          pendingConsentCustomers: Number(cCounts.pending),
-          optedOutCustomers: Number(cCounts.opted_out),
+          optedInCustomers: cCounts.opted_in,
+          pendingConsentCustomers: cCounts.pending,
+          optedOutCustomers: cCounts.opted_out,
           totalOrders,
           totalRevenue: totalOrders > 0 ? Math.round(totalRevenue * 100) / 100 : null,
           averageOrderValue:
@@ -201,11 +251,7 @@ dashboardRouter.get(
           totalCampaigns,
           activeAutomations,
         },
-        topItems: topItemsRes.rows.map((item) => ({
-          itemName: item.item_name,
-          totalQuantity: Number(item.total_qty),
-          orderMentions: Number(item.order_mentions),
-        })),
+        topItems: row!.top_items,
         whatsapp: {
           connectionStatus: wa?.connection_status ?? 'not_configured',
           providerMode: wa?.provider_mode ?? 'mock',
@@ -218,24 +264,8 @@ dashboardRouter.get(
           whatsappConnected: wa?.connection_status === 'connected',
           firstCampaignSent: totalCampaigns > 0,
         },
-        segments: segmentsRes.rows.map((s) => ({
-          id: s.id,
-          key: s.key,
-          name: s.name,
-          description: s.description,
-          suggestedStrategy: s.suggested_strategy,
-          customerCount: s.customer_count,
-        })),
-        recentImports: recentImportsRes.rows.map((b) => ({
-          id: b.id,
-          fileName: b.file_name,
-          datasetType: b.dataset_type,
-          status: b.status,
-          totalRows: b.total_rows,
-          importedCustomersCount: b.imported_customers_count,
-          importedOrdersCount: b.imported_orders_count,
-          createdAt: b.created_at,
-        })),
+        segments: row!.segments,
+        recentImports: row!.recent_imports,
       };
     });
 

@@ -1,7 +1,8 @@
 import { BarChart3, Info, Repeat, Send, Ticket } from 'lucide-react';
-import { useEffect, useState } from 'react';
+import { PageSkeleton } from '../components/PageSkeleton';
 import { apiRequest } from '../lib/api';
 import { useAuth } from '../lib/auth';
+import { useCachedQuery } from '../lib/cache';
 
 interface AnalyticsPayload {
   analyticsScope: string;
@@ -71,21 +72,16 @@ interface AnalyticsPayload {
 
 export function AnalyticsPage() {
   const { activeRestaurant, token } = useAuth();
-  const [data, setData] = useState<AnalyticsPayload | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
+  const restaurantId = activeRestaurant?.id;
 
-  useEffect(() => {
-    if (!activeRestaurant || !token) return;
-    setLoading(true);
-    apiRequest<AnalyticsPayload>(`/api/v1/restaurants/${activeRestaurant.id}/analytics`, { token })
-      .then(setData)
-      .catch((err) => setError(err instanceof Error ? err.message : 'Failed to load analytics'))
-      .finally(() => setLoading(false));
-  }, [activeRestaurant, token]);
+  const { data, loading, error } = useCachedQuery<AnalyticsPayload>(
+    restaurantId ? `r:${restaurantId}:analytics` : null,
+    () => apiRequest<AnalyticsPayload>(`/api/v1/restaurants/${restaurantId}/analytics`, { token }),
+    { enabled: Boolean(restaurantId && token), staleTimeMs: 30_000 },
+  );
 
-  if (loading) {
-    return <div className="text-sm text-[#7B6859]">Loading retention &amp; attribution analytics...</div>;
+  if (loading && !data) {
+    return <PageSkeleton cards={4} rows={5} />;
   }
 
   if (error || !data) {

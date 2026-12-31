@@ -3,7 +3,7 @@ import {
   TEMPLATE_VARIABLE_SOURCES,
   type DiscountType,
   type TemplateVariableSource,
-} from '@cafepulse/shared';
+} from '@cafepulse/shared/constants';
 import {
   AlertTriangle,
   CheckCircle2,
@@ -16,8 +16,14 @@ import {
 } from 'lucide-react';
 import React, { useCallback, useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
+import { PageSkeleton } from '../components/PageSkeleton';
 import { apiRequest } from '../lib/api';
 import { useAuth } from '../lib/auth';
+import {
+  fetchWithCache,
+  getCachedQueryData,
+  invalidateRestaurantCache,
+} from '../lib/cache';
 import type { DashboardPayload } from './OverviewPage';
 
 interface CampaignItem {
@@ -73,13 +79,39 @@ interface MessageLogItem {
 
 export function CampaignsPage() {
   const { activeRestaurant, token } = useAuth();
-  const [campaigns, setCampaigns] = useState<CampaignItem[]>([]);
-  const [segments, setSegments] = useState<DashboardPayload['segments']>([]);
-  const [templates, setTemplates] = useState<TemplateItem[]>([]);
-  const [waStatus, setWaStatus] = useState<{ connectionStatus: string; providerMode: string }>({
-    connectionStatus: 'not_configured',
-    providerMode: 'mock',
-  });
+  const restaurantId = activeRestaurant?.id;
+  const [campaigns, setCampaigns] = useState<CampaignItem[]>(
+    () =>
+      (restaurantId
+        ? getCachedQueryData<{ campaigns: CampaignItem[] }>(`r:${restaurantId}:campaigns`)?.data
+            .campaigns
+        : undefined) ?? [],
+  );
+  const [segments, setSegments] = useState<DashboardPayload['segments']>(
+    () =>
+      (restaurantId
+        ? getCachedQueryData<DashboardPayload>(`r:${restaurantId}:dashboard`)?.data.segments
+        : undefined) ?? [],
+  );
+  const [templates, setTemplates] = useState<TemplateItem[]>(
+    () =>
+      (restaurantId
+        ? getCachedQueryData<{ templates: TemplateItem[] }>(
+            `r:${restaurantId}:whatsapp-templates`,
+          )?.data.templates
+        : undefined) ?? [],
+  );
+  const [waStatus, setWaStatus] = useState<{ connectionStatus: string; providerMode: string }>(
+    () =>
+      (restaurantId
+        ? getCachedQueryData<{ whatsapp: { connectionStatus: string; providerMode: string } }>(
+            `r:${restaurantId}:whatsapp`,
+          )?.data.whatsapp
+        : undefined) ?? {
+        connectionStatus: 'not_configured',
+        providerMode: 'mock',
+      },
+  );
 
   const [showBuilder, setShowBuilder] = useState(false);
   const [name, setName] = useState('');
@@ -103,42 +135,73 @@ export function CampaignsPage() {
     messageLogs: MessageLogItem[];
   } | null>(null);
 
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(
+    () =>
+      !(
+        restaurantId &&
+        getCachedQueryData(`r:${restaurantId}:campaigns`) &&
+        getCachedQueryData(`r:${restaurantId}:whatsapp-templates`)
+      ),
+  );
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const loadData = useCallback(async () => {
-    if (!activeRestaurant || !token) return;
-    setLoading(true);
-    try {
-      const [campRes, dashRes, tplRes, waRes] = await Promise.all([
-        apiRequest<{ campaigns: CampaignItem[] }>(
-          `/api/v1/restaurants/${activeRestaurant.id}/campaigns`,
-          { token },
-        ),
-        apiRequest<DashboardPayload>(`/api/v1/restaurants/${activeRestaurant.id}/dashboard`, {
-          token,
-        }),
-        apiRequest<{ templates: TemplateItem[] }>(
-          `/api/v1/restaurants/${activeRestaurant.id}/whatsapp/templates`,
-          { token },
-        ),
-        apiRequest<{ whatsapp: { connectionStatus: string; providerMode: string } }>(
-          `/api/v1/restaurants/${activeRestaurant.id}/whatsapp`,
-          { token },
-        ),
-      ]);
-      setCampaigns(campRes.campaigns);
-      setSegments(dashRes.segments);
-      setTemplates(tplRes.templates);
-      setWaStatus(waRes.whatsapp);
-      if (tplRes.templates.length > 0 && !templateId) {
-        setTemplateId(tplRes.templates[0]!.id);
+  const loadData = useCallback(
+    async (force = false) => {
+      if (!activeRestaurant || !token) return;
+      const rid = activeRestaurant.id;
+      const hasCached = Boolean(
+        getCachedQueryData(`r:${rid}:campaigns`) &&
+          getCachedQueryData(`r:${rid}:whatsapp-templates`),
+      );
+      if (!hasCached) setLoading(true);
+      try {
+        const [campRes, dashRes, tplRes, waRes] = await Promise.all([
+          fetchWithCache(
+            `r:${rid}:campaigns`,
+            () =>
+              apiRequest<{ campaigns: CampaignItem[] }>(`/api/v1/restaurants/${rid}/campaigns`, {
+                token,
+              }),
+            { force, staleTimeMs: 30_000 },
+          ),
+          fetchWithCache(
+            `r:${rid}:dashboard`,
+            () => apiRequest<DashboardPayload>(`/api/v1/restaurants/${rid}/dashboard`, { token }),
+            { force, staleTimeMs: 30_000 },
+          ),
+          fetchWithCache(
+            `r:${rid}:whatsapp-templates`,
+            () =>
+              apiRequest<{ templates: TemplateItem[] }>(
+                `/api/v1/restaurants/${rid}/whatsapp/templates`,
+                { token },
+              ),
+            { force, staleTimeMs: 60_000 },
+          ),
+          fetchWithCache(
+            `r:${rid}:whatsapp`,
+            () =>
+              apiRequest<{ whatsapp: { connectionStatus: string; providerMode: string } }>(
+                `/api/v1/restaurants/${rid}/whatsapp`,
+                { token },
+              ),
+            { force, staleTimeMs: 60_000 },
+          ),
+        ]);
+        setCampaigns(campRes.campaigns);
+        setSegments(dashRes.segments);
+        setTemplates(tplRes.templates);
+        setWaStatus(waRes.whatsapp);
+        if (tplRes.templates.length > 0 && !templateId) {
+          setTemplateId(tplRes.templates[0]!.id);
+        }
+      } finally {
+        setLoading(false);
       }
-    } finally {
-      setLoading(false);
-    }
-  }, [activeRestaurant, token, templateId]);
+    },
+    [activeRestaurant, token, templateId],
+  );
 
   useEffect(() => {
     void loadData();
@@ -237,7 +300,8 @@ export function CampaignsPage() {
       });
       setShowBuilder(false);
       setName('');
-      await loadData();
+      invalidateRestaurantCache(activeRestaurant.id);
+      await loadData(true);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to create campaign');
     } finally {
@@ -264,7 +328,8 @@ export function CampaignsPage() {
       token,
       body: { eventType, ...opts },
     });
-    await Promise.all([openCampaignLogs(inspectCampaign.campaign.id), loadData()]);
+    invalidateRestaurantCache(activeRestaurant.id);
+    await Promise.all([openCampaignLogs(inspectCampaign.campaign.id), loadData(true)]);
   }
 
   return (
@@ -316,7 +381,7 @@ export function CampaignsPage() {
       )}
 
       {loading ? (
-        <div className="text-sm text-[#7B6859]">Loading campaigns...</div>
+        <PageSkeleton cards={0} rows={4} />
       ) : campaigns.length === 0 ? (
         <div className="rounded-2xl border border-[#E8DFD3] bg-white p-10 text-center space-y-2">
           <Megaphone className="h-8 w-8 text-[#B45309] mx-auto" />

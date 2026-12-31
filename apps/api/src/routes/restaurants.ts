@@ -5,13 +5,18 @@ import {
   DEFAULT_RFM_CONFIG_BY_CAFE_TYPE,
   SYSTEM_SEGMENT_PRESETS,
   updateRestaurantSchema,
+  type RestaurantRole,
 } from '@cafepulse/shared';
 import { Router } from 'express';
 import { z } from 'zod';
 import { withRlsContext, withSystemContext } from '../db/pool.js';
 import { AppError, asyncHandler } from '../lib/errors.js';
 import { requireAuth } from '../middleware/auth.js';
-import { requireRestaurantMember } from '../middleware/tenant.js';
+import {
+  assertTenantRole,
+  parseTenantRestaurantId,
+  requireRestaurantMember,
+} from '../middleware/tenant.js';
 import { recomputeRestaurantIntelligence } from '../services/intelligenceEngine.js';
 
 export const restaurantsRouter = Router();
@@ -221,70 +226,73 @@ restaurantsRouter.post(
 restaurantsRouter.get(
   '/:restaurantId',
   requireAuth,
-  requireRestaurantMember(),
   asyncHandler(async (req, res) => {
-    const { restaurantId, role } = req.tenant!;
+    const restaurantId = parseTenantRestaurantId(req);
     const userId = req.authUser!.id;
 
-    const restaurant = await withRlsContext(userId, async (client) => {
+    const payload = await withRlsContext(userId, async (client) => {
       const result = await client.query<{
-        id: string;
-        name: string;
-        slug: string;
-        cafe_type: string;
-        default_country_code: string;
-        currency_code: string;
-        timezone: string;
-        subscription_tier: string;
-        rfm_config: unknown;
-        messaging_cooldown_hours: number;
-        analytics_scope: string;
-        created_at: string;
+        member_role: RestaurantRole | null;
+        restaurant: {
+          id: string;
+          name: string;
+          slug: string;
+          cafeType: string;
+          defaultCountryCode: string;
+          currencyCode: string;
+          timezone: string;
+          subscriptionTier: string;
+          rfmConfig: unknown;
+          messagingCooldownHours: number;
+          analyticsScope: string;
+          createdAt: string;
+        } | null;
       }>(
         `
         SELECT
-          id,
-          name,
-          slug,
-          cafe_type,
-          default_country_code,
-          currency_code,
-          timezone,
-          subscription_tier,
-          rfm_config,
-          messaging_cooldown_hours,
-          analytics_scope,
-          created_at
-        FROM public.restaurants
-        WHERE id = $1
-        LIMIT 1
+          (
+            SELECT role
+            FROM public.restaurant_members
+            WHERE restaurant_id = $1 AND user_id = $2
+            LIMIT 1
+          ) AS member_role,
+          (
+            SELECT json_build_object(
+              'id', id,
+              'name', name,
+              'slug', slug,
+              'cafeType', cafe_type,
+              'defaultCountryCode', default_country_code,
+              'currencyCode', trim(currency_code),
+              'timezone', timezone,
+              'subscriptionTier', subscription_tier,
+              'rfmConfig', rfm_config,
+              'messagingCooldownHours', messaging_cooldown_hours,
+              'analyticsScope', analytics_scope,
+              'createdAt', created_at
+            )
+            FROM public.restaurants
+            WHERE id = $1
+            LIMIT 1
+          ) AS restaurant
         `,
-        [restaurantId],
+        [restaurantId, userId],
       );
-      return result.rows[0];
+
+      const row = result.rows[0];
+      const role = assertTenantRole(row?.member_role);
+      if (!row?.restaurant) {
+        throw new AppError(404, 'RESTAURANT_NOT_FOUND', 'Cafe workspace not found');
+      }
+      return {
+        restaurant: {
+          ...row.restaurant,
+          role,
+        },
+      };
     });
 
-    if (!restaurant) {
-      throw new AppError(404, 'RESTAURANT_NOT_FOUND', 'Cafe workspace not found');
-    }
-
-    res.json({
-      restaurant: {
-        id: restaurant.id,
-        name: restaurant.name,
-        slug: restaurant.slug,
-        cafeType: restaurant.cafe_type,
-        defaultCountryCode: restaurant.default_country_code,
-        currencyCode: restaurant.currency_code.trim(),
-        timezone: restaurant.timezone,
-        subscriptionTier: restaurant.subscription_tier,
-        rfmConfig: restaurant.rfm_config,
-        messagingCooldownHours: restaurant.messaging_cooldown_hours,
-        analyticsScope: restaurant.analytics_scope,
-        role,
-        createdAt: restaurant.created_at,
-      },
-    });
+    res.json(payload);
   }),
 );
 
@@ -405,48 +413,59 @@ restaurantsRouter.patch(
 restaurantsRouter.get(
   '/:restaurantId/members',
   requireAuth,
-  requireRestaurantMember(),
   asyncHandler(async (req, res) => {
-    const { restaurantId } = req.tenant!;
+    const restaurantId = parseTenantRestaurantId(req);
     const userId = req.authUser!.id;
 
-    const members = await withRlsContext(userId, async (client) => {
+    const payload = await withRlsContext(userId, async (client) => {
       const result = await client.query<{
-        id: string;
-        user_id: string;
-        role: string;
-        email: string;
-        full_name: string | null;
-        created_at: string;
+        member_role: RestaurantRole | null;
+        members: Array<{
+          id: string;
+          userId: string;
+          role: string;
+          email: string;
+          fullName: string | null;
+          createdAt: string;
+        }>;
       }>(
         `
         SELECT
-          rm.id,
-          rm.user_id,
-          rm.role,
-          p.email,
-          p.full_name,
-          rm.created_at
-        FROM public.restaurant_members rm
-        JOIN public.profiles p ON p.id = rm.user_id
-        WHERE rm.restaurant_id = $1
-        ORDER BY rm.created_at ASC
+          (
+            SELECT role
+            FROM public.restaurant_members
+            WHERE restaurant_id = $1 AND user_id = $2
+            LIMIT 1
+          ) AS member_role,
+          coalesce(
+            (
+              SELECT json_agg(
+                json_build_object(
+                  'id', rm.id,
+                  'userId', rm.user_id,
+                  'role', rm.role,
+                  'email', p.email,
+                  'fullName', p.full_name,
+                  'createdAt', rm.created_at
+                )
+                ORDER BY rm.created_at ASC
+              )
+              FROM public.restaurant_members rm
+              JOIN public.profiles p ON p.id = rm.user_id
+              WHERE rm.restaurant_id = $1
+            ),
+            '[]'::json
+          ) AS members
         `,
-        [restaurantId],
+        [restaurantId, userId],
       );
-      return result.rows;
+
+      const row = result.rows[0];
+      assertTenantRole(row?.member_role);
+      return { members: row?.members ?? [] };
     });
 
-    res.json({
-      members: members.map((m) => ({
-        id: m.id,
-        userId: m.user_id,
-        role: m.role,
-        email: m.email,
-        fullName: m.full_name,
-        createdAt: m.created_at,
-      })),
-    });
+    res.json(payload);
   }),
 );
 

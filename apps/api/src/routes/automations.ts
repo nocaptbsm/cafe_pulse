@@ -1,10 +1,18 @@
-import { createAutomationRuleSchema, updateAutomationRuleSchema } from '@cafepulse/shared';
+import {
+  createAutomationRuleSchema,
+  updateAutomationRuleSchema,
+  type RestaurantRole,
+} from '@cafepulse/shared';
 import { Router } from 'express';
 import { z } from 'zod';
 import { withRlsContext, withSystemContext } from '../db/pool.js';
 import { AppError, asyncHandler } from '../lib/errors.js';
 import { requireAuth } from '../middleware/auth.js';
-import { requireRestaurantMember } from '../middleware/tenant.js';
+import {
+  assertTenantRole,
+  parseTenantRestaurantId,
+  requireRestaurantMember,
+} from '../middleware/tenant.js';
 import { evaluateAutomationsForRestaurant } from '../services/automationEngine.js';
 import { processQueuedMessageLog } from '../services/messageDispatcher.js';
 import { enqueueMessageSend } from '../services/queue.js';
@@ -16,118 +24,151 @@ const ruleIdSchema = z.string().uuid();
 automationsRouter.get(
   '/',
   requireAuth,
-  requireRestaurantMember(),
   asyncHandler(async (req, res) => {
-    const { restaurantId } = req.tenant!;
+    const restaurantId = parseTenantRestaurantId(req);
     const userId = req.authUser!.id;
 
     const data = await withRlsContext(userId, async (client) => {
-      const rulesRes = await client.query<{
-        id: string;
-        name: string;
-        trigger_type: string;
-        is_active: boolean;
-        config: unknown;
-        template_id: string | null;
-        template_name: string | null;
-        coupon_id: string | null;
-        coupon_code: string | null;
-        sent_count: string;
-        skipped_cooldown_count: string;
-        skipped_consent_count: string;
-        failed_count: string;
-        created_at: string;
+      const result = await client.query<{
+        member_role: RestaurantRole | null;
+        rules: Array<{
+          id: string;
+          name: string;
+          triggerType: string;
+          isActive: boolean;
+          config: unknown;
+          templateId: string | null;
+          templateName: string | null;
+          couponId: string | null;
+          couponCode: string | null;
+          stats: {
+            sent: number;
+            skippedCooldown: number;
+            skippedConsent: number;
+            failed: number;
+          };
+          createdAt: string;
+        }>;
+        executions: Array<{
+          id: string;
+          ruleName: string;
+          triggerType: string;
+          customerName: string | null;
+          phoneE164: string;
+          status: string;
+          reason: string | null;
+          executedAt: string;
+        }>;
       }>(
         `
+        WITH membership AS (
+          SELECT role
+          FROM public.restaurant_members
+          WHERE restaurant_id = $1 AND user_id = $2
+          LIMIT 1
+        ),
+        rules_list AS (
+          SELECT coalesce(
+            json_agg(
+              json_build_object(
+                'id', sub.id,
+                'name', sub.name,
+                'triggerType', sub.trigger_type,
+                'isActive', sub.is_active,
+                'config', sub.config,
+                'templateId', sub.template_id,
+                'templateName', sub.template_name,
+                'couponId', sub.coupon_id,
+                'couponCode', sub.coupon_code,
+                'stats', json_build_object(
+                  'sent', sub.sent_count,
+                  'skippedCooldown', sub.skipped_cooldown_count,
+                  'skippedConsent', sub.skipped_consent_count,
+                  'failed', sub.failed_count
+                ),
+                'createdAt', sub.created_at
+              )
+              ORDER BY sub.created_at DESC
+            ),
+            '[]'::json
+          ) AS items
+          FROM (
+            SELECT
+              ar.id,
+              ar.name,
+              ar.trigger_type,
+              ar.is_active,
+              ar.config,
+              ar.template_id,
+              tpl.name AS template_name,
+              ar.coupon_id,
+              cp.code AS coupon_code,
+              count(ae.id) FILTER (WHERE ae.status = 'sent')::int AS sent_count,
+              count(ae.id) FILTER (WHERE ae.status = 'skipped_cooldown')::int AS skipped_cooldown_count,
+              count(ae.id) FILTER (WHERE ae.status = 'skipped_consent')::int AS skipped_consent_count,
+              count(ae.id) FILTER (WHERE ae.status = 'failed')::int AS failed_count,
+              ar.created_at
+            FROM public.automation_rules ar
+            LEFT JOIN public.message_templates tpl ON tpl.id = ar.template_id
+            LEFT JOIN public.coupons cp ON cp.id = ar.coupon_id
+            LEFT JOIN public.automation_executions ae ON ae.automation_rule_id = ar.id
+            WHERE ar.restaurant_id = $1
+            GROUP BY ar.id, tpl.name, cp.code
+            ORDER BY ar.created_at DESC
+          ) sub
+        ),
+        exec_list AS (
+          SELECT coalesce(
+            json_agg(
+              json_build_object(
+                'id', sub.id,
+                'ruleName', sub.rule_name,
+                'triggerType', sub.trigger_type,
+                'customerName', sub.customer_name,
+                'phoneE164', sub.phone_e164,
+                'status', sub.status,
+                'reason', sub.reason,
+                'executedAt', sub.executed_at
+              )
+              ORDER BY sub.executed_at DESC
+            ),
+            '[]'::json
+          ) AS items
+          FROM (
+            SELECT
+              ae.id,
+              ar.name AS rule_name,
+              ar.trigger_type,
+              c.full_name AS customer_name,
+              c.phone_e164,
+              ae.status,
+              ae.reason,
+              ae.executed_at
+            FROM public.automation_executions ae
+            JOIN public.automation_rules ar ON ar.id = ae.automation_rule_id
+            JOIN public.customers c ON c.id = ae.customer_id
+            WHERE ae.restaurant_id = $1
+            ORDER BY ae.executed_at DESC
+            LIMIT 30
+          ) sub
+        )
         SELECT
-          ar.id,
-          ar.name,
-          ar.trigger_type,
-          ar.is_active,
-          ar.config,
-          ar.template_id,
-          tpl.name AS template_name,
-          ar.coupon_id,
-          cp.code AS coupon_code,
-          count(ae.id) FILTER (WHERE ae.status = 'sent')::text AS sent_count,
-          count(ae.id) FILTER (WHERE ae.status = 'skipped_cooldown')::text AS skipped_cooldown_count,
-          count(ae.id) FILTER (WHERE ae.status = 'skipped_consent')::text AS skipped_consent_count,
-          count(ae.id) FILTER (WHERE ae.status = 'failed')::text AS failed_count,
-          ar.created_at
-        FROM public.automation_rules ar
-        LEFT JOIN public.message_templates tpl ON tpl.id = ar.template_id
-        LEFT JOIN public.coupons cp ON cp.id = ar.coupon_id
-        LEFT JOIN public.automation_executions ae ON ae.automation_rule_id = ar.id
-        WHERE ar.restaurant_id = $1
-        GROUP BY ar.id, tpl.name, cp.code
-        ORDER BY ar.created_at DESC
+          (SELECT role FROM membership) AS member_role,
+          (SELECT items FROM rules_list) AS rules,
+          (SELECT items FROM exec_list) AS executions
         `,
-        [restaurantId],
+        [restaurantId, userId],
       );
 
-      const recentExecsRes = await client.query<{
-        id: string;
-        rule_name: string;
-        trigger_type: string;
-        customer_name: string | null;
-        phone_e164: string;
-        status: string;
-        reason: string | null;
-        executed_at: string;
-      }>(
-        `
-        SELECT
-          ae.id,
-          ar.name AS rule_name,
-          ar.trigger_type,
-          c.full_name AS customer_name,
-          c.phone_e164,
-          ae.status,
-          ae.reason,
-          ae.executed_at
-        FROM public.automation_executions ae
-        JOIN public.automation_rules ar ON ar.id = ae.automation_rule_id
-        JOIN public.customers c ON c.id = ae.customer_id
-        WHERE ae.restaurant_id = $1
-        ORDER BY ae.executed_at DESC
-        LIMIT 30
-        `,
-        [restaurantId],
-      );
-
-      return { rules: rulesRes.rows, executions: recentExecsRes.rows };
+      const row = result.rows[0];
+      assertTenantRole(row?.member_role);
+      return {
+        rules: row?.rules ?? [],
+        recentExecutions: row?.executions ?? [],
+      };
     });
 
-    res.json({
-      rules: data.rules.map((r) => ({
-        id: r.id,
-        name: r.name,
-        triggerType: r.trigger_type,
-        isActive: r.is_active,
-        config: r.config,
-        templateId: r.template_id,
-        templateName: r.template_name,
-        couponId: r.coupon_id,
-        couponCode: r.coupon_code,
-        stats: {
-          sent: Number(r.sent_count),
-          skippedCooldown: Number(r.skipped_cooldown_count),
-          skippedConsent: Number(r.skipped_consent_count),
-          failed: Number(r.failed_count),
-        },
-        createdAt: r.created_at,
-      })),
-      recentExecutions: data.executions.map((e) => ({
-        id: e.id,
-        ruleName: e.rule_name,
-        triggerType: e.trigger_type,
-        customerName: e.customer_name,
-        phoneE164: e.phone_e164,
-        status: e.status,
-        reason: e.reason,
-        executedAt: e.executed_at,
-      })),
-    });
+    res.json(data);
   }),
 );
 

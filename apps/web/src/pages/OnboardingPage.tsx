@@ -1,4 +1,4 @@
-import { CAFE_TYPES, type CafeType } from '@cafepulse/shared';
+import { CAFE_TYPES, type CafeType } from '@cafepulse/shared/constants';
 import { ArrowRight, Coffee } from 'lucide-react';
 import React, { useState } from 'react';
 import { useNavigate } from 'react-router-dom';

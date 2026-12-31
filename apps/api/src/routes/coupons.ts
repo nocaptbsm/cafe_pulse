@@ -3,86 +3,114 @@ import {
   lookupCouponSchema,
   normalizePhoneNumber,
   redeemCouponSchema,
+  type RestaurantRole,
 } from '@cafepulse/shared';
 import { Router } from 'express';
 import { withRlsContext } from '../db/pool.js';
 import { AppError, asyncHandler } from '../lib/errors.js';
 import { requireAuth } from '../middleware/auth.js';
-import { requireRestaurantMember } from '../middleware/tenant.js';
+import {
+  assertTenantRole,
+  parseTenantRestaurantId,
+  requireRestaurantMember,
+} from '../middleware/tenant.js';
 
 export const couponsRouter = Router({ mergeParams: true });
 
 couponsRouter.get(
   '/',
   requireAuth,
-  requireRestaurantMember(),
   asyncHandler(async (req, res) => {
-    const { restaurantId } = req.tenant!;
+    const restaurantId = parseTenantRestaurantId(req);
     const userId = req.authUser!.id;
 
-    const coupons = await withRlsContext(userId, async (client) => {
+    const payload = await withRlsContext(userId, async (client) => {
       const result = await client.query<{
-        id: string;
-        code: string;
-        discount_type: string;
-        discount_value: string;
-        description: string | null;
-        min_order_amount: string | null;
-        valid_from: string;
-        valid_until: string | null;
-        max_redemptions: number | null;
-        is_single_use_per_customer: boolean;
-        campaign_name: string | null;
-        redemption_count: string;
-        attributed_revenue: string;
-        created_at: string;
+        member_role: RestaurantRole | null;
+        coupons: Array<{
+          id: string;
+          code: string;
+          discountType: string;
+          discountValue: number;
+          description: string | null;
+          minOrderAmount: number | null;
+          validFrom: string;
+          validUntil: string | null;
+          maxRedemptions: number | null;
+          isSingleUsePerCustomer: boolean;
+          campaignName: string | null;
+          redemptionCount: number;
+          attributedRevenue: number;
+          createdAt: string;
+        }>;
       }>(
         `
+        WITH membership AS (
+          SELECT role
+          FROM public.restaurant_members
+          WHERE restaurant_id = $1 AND user_id = $2
+          LIMIT 1
+        ),
+        cp_list AS (
+          SELECT coalesce(
+            json_agg(
+              json_build_object(
+                'id', sub.id,
+                'code', sub.code,
+                'discountType', sub.discount_type,
+                'discountValue', sub.discount_value,
+                'description', sub.description,
+                'minOrderAmount', sub.min_order_amount,
+                'validFrom', sub.valid_from,
+                'validUntil', sub.valid_until,
+                'maxRedemptions', sub.max_redemptions,
+                'isSingleUsePerCustomer', sub.is_single_use_per_customer,
+                'campaignName', sub.campaign_name,
+                'redemptionCount', sub.redemption_count,
+                'attributedRevenue', sub.attributed_revenue,
+                'createdAt', sub.created_at
+              )
+              ORDER BY sub.created_at DESC
+            ),
+            '[]'::json
+          ) AS items
+          FROM (
+            SELECT
+              cp.id,
+              cp.code,
+              cp.discount_type,
+              cp.discount_value::float8 AS discount_value,
+              cp.description,
+              cp.min_order_amount::float8 AS min_order_amount,
+              cp.valid_from,
+              cp.valid_until,
+              cp.max_redemptions,
+              cp.is_single_use_per_customer,
+              camp.name AS campaign_name,
+              count(cr.id)::int AS redemption_count,
+              coalesce(sum(cr.order_amount), 0)::float8 AS attributed_revenue,
+              cp.created_at
+            FROM public.coupons cp
+            LEFT JOIN public.campaigns camp ON camp.id = cp.campaign_id
+            LEFT JOIN public.coupon_redemptions cr ON cr.coupon_id = cp.id
+            WHERE cp.restaurant_id = $1
+            GROUP BY cp.id, camp.name
+            ORDER BY cp.created_at DESC
+          ) sub
+        )
         SELECT
-          cp.id,
-          cp.code,
-          cp.discount_type,
-          cp.discount_value::text,
-          cp.description,
-          cp.min_order_amount::text,
-          cp.valid_from,
-          cp.valid_until,
-          cp.max_redemptions,
-          cp.is_single_use_per_customer,
-          camp.name AS campaign_name,
-          count(cr.id)::text AS redemption_count,
-          coalesce(sum(cr.order_amount), 0)::text AS attributed_revenue,
-          cp.created_at
-        FROM public.coupons cp
-        LEFT JOIN public.campaigns camp ON camp.id = cp.campaign_id
-        LEFT JOIN public.coupon_redemptions cr ON cr.coupon_id = cp.id
-        WHERE cp.restaurant_id = $1
-        GROUP BY cp.id, camp.name
-        ORDER BY cp.created_at DESC
+          (SELECT role FROM membership) AS member_role,
+          (SELECT items FROM cp_list) AS coupons
         `,
-        [restaurantId],
+        [restaurantId, userId],
       );
-      return result.rows;
+
+      const row = result.rows[0];
+      assertTenantRole(row?.member_role);
+      return { coupons: row?.coupons ?? [] };
     });
 
-    res.json({
-      coupons: coupons.map((c) => ({
-        id: c.id,
-        code: c.code,
-        discountType: c.discount_type,
-        discountValue: Number(c.discount_value),
-        description: c.description,
-        minOrderAmount: c.min_order_amount ? Number(c.min_order_amount) : null,
-        validFrom: c.valid_from,
-        validUntil: c.valid_until,
-        maxRedemptions: c.max_redemptions,
-        isSingleUsePerCustomer: c.is_single_use_per_customer,
-        campaignName: c.campaign_name,
-        redemptionCount: Number(c.redemption_count),
-        attributedRevenue: Number(c.attributed_revenue),
-        createdAt: c.created_at,
-      })),
-    });
+    res.json(payload);
   }),
 );
 

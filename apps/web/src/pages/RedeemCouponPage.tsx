@@ -1,7 +1,8 @@
 import { CheckCircle2, Search, Ticket } from 'lucide-react';
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useState } from 'react';
 import { apiRequest } from '../lib/api';
 import { useAuth } from '../lib/auth';
+import { invalidateRestaurantCache, useCachedQuery } from '../lib/cache';
 
 interface CouponRow {
   id: string;
@@ -41,22 +42,18 @@ export function RedeemCouponPage() {
   const [notes, setNotes] = useState('');
 
   const [lookup, setLookup] = useState<LookupResult | null>(null);
-  const [coupons, setCoupons] = useState<CouponRow[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [success, setSuccess] = useState<string | null>(null);
-
-  const loadCoupons = useCallback(async () => {
-    if (!activeRestaurant || !token) return;
-    const res = await apiRequest<{ coupons: CouponRow[] }>(
-      `/api/v1/restaurants/${activeRestaurant.id}/coupons`,
-      { token },
-    );
-    setCoupons(res.coupons);
-  }, [activeRestaurant, token]);
-
-  useEffect(() => {
-    void loadCoupons();
-  }, [loadCoupons]);
+  const { data: couponsData, reload: loadCoupons } = useCachedQuery<{ coupons: CouponRow[] }>(
+    activeRestaurant ? `r:${activeRestaurant.id}:coupons` : null,
+    () =>
+      apiRequest<{ coupons: CouponRow[] }>(
+        `/api/v1/restaurants/${activeRestaurant!.id}/coupons`,
+        { token },
+      ),
+    { enabled: Boolean(activeRestaurant && token), staleTimeMs: 30_000 },
+  );
+  const coupons = couponsData?.coupons ?? [];
 
   async function handleLookup(e: React.FormEvent) {
     e.preventDefault();
@@ -108,6 +105,7 @@ export function RedeemCouponPage() {
       setPhoneNumber('');
       setOrderAmount('');
       setNotes('');
+      invalidateRestaurantCache(activeRestaurant.id);
       await loadCoupons();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to redeem coupon');

@@ -1,8 +1,9 @@
-import { SUBSCRIPTION_TIERS, type SubscriptionTier } from '@cafepulse/shared';
+import { SUBSCRIPTION_TIERS, type SubscriptionTier } from '@cafepulse/shared/constants';
 import { AlertCircle, Building2, ShieldAlert } from 'lucide-react';
-import { useCallback, useEffect, useState } from 'react';
+import { PageSkeleton } from '../components/PageSkeleton';
 import { apiRequest } from '../lib/api';
 import { useAuth } from '../lib/auth';
+import { useCachedQuery } from '../lib/cache';
 
 interface AdminOverviewPayload {
   summary: {
@@ -35,26 +36,11 @@ interface AdminOverviewPayload {
 
 export function AdminPage() {
   const { token, user } = useAuth();
-  const [data, setData] = useState<AdminOverviewPayload | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const [loading, setLoading] = useState(true);
-
-  const loadAdmin = useCallback(async () => {
-    if (!token) return;
-    setLoading(true);
-    try {
-      const res = await apiRequest<AdminOverviewPayload>('/api/v1/admin/overview', { token });
-      setData(res);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Platform admin access denied');
-    } finally {
-      setLoading(false);
-    }
-  }, [token]);
-
-  useEffect(() => {
-    void loadAdmin();
-  }, [loadAdmin]);
+  const { data, error, loading, reload: loadAdmin } = useCachedQuery<AdminOverviewPayload>(
+    token && user?.isPlatformAdmin ? 'admin:overview' : null,
+    () => apiRequest<AdminOverviewPayload>('/api/v1/admin/overview', { token }),
+    { enabled: Boolean(token && user?.isPlatformAdmin), staleTimeMs: 30_000 },
+  );
 
   async function handleTierChange(restaurantId: string, subscriptionTier: SubscriptionTier) {
     if (!token) return;
@@ -75,8 +61,8 @@ export function AdminPage() {
     );
   }
 
-  if (loading) {
-    return <div className="text-sm text-[#7B6859]">Loading platform health...</div>;
+  if (loading && !data) {
+    return <PageSkeleton cards={6} rows={5} />;
   }
 
   if (error || !data) {

@@ -4,6 +4,7 @@ import {
   importColumnMappingSchema,
   retentionCleanupSchema,
   saveMappingProfileSchema,
+  type RestaurantRole,
 } from '@cafepulse/shared';
 import { Router } from 'express';
 import multer from 'multer';
@@ -11,7 +12,11 @@ import { z } from 'zod';
 import { withRlsContext } from '../db/pool.js';
 import { AppError, asyncHandler } from '../lib/errors.js';
 import { requireAuth } from '../middleware/auth.js';
-import { requireRestaurantMember } from '../middleware/tenant.js';
+import {
+  assertTenantRole,
+  parseTenantRestaurantId,
+  requireRestaurantMember,
+} from '../middleware/tenant.js';
 import {
   commitImportBatch,
   inspectSpreadsheet,
@@ -46,75 +51,96 @@ function csvEscape(value: unknown): string {
 importsRouter.get(
   '/',
   requireAuth,
-  requireRestaurantMember(),
   asyncHandler(async (req, res) => {
-    const { restaurantId } = req.tenant!;
+    const restaurantId = parseTenantRestaurantId(req);
     const userId = req.authUser!.id;
 
-    const batches = await withRlsContext(userId, async (client) => {
+    const payload = await withRlsContext(userId, async (client) => {
       const result = await client.query<{
-        id: string;
-        file_name: string;
-        dataset_type: string;
-        status: string;
-        consent_attested: boolean;
-        consent_source: string | null;
-        total_rows: number;
-        valid_rows: number;
-        warning_rows: number;
-        error_rows: number;
-        imported_customers_count: number;
-        imported_orders_count: number;
-        summary: unknown;
-        created_at: string;
-        completed_at: string | null;
+        member_role: RestaurantRole | null;
+        batches: Array<{
+          id: string;
+          fileName: string;
+          datasetType: string;
+          status: string;
+          consentAttested: boolean;
+          consentSource: string | null;
+          totalRows: number;
+          validRows: number;
+          warningRows: number;
+          errorRows: number;
+          importedCustomersCount: number;
+          importedOrdersCount: number;
+          summary: unknown;
+          createdAt: string;
+          completedAt: string | null;
+        }>;
       }>(
         `
         SELECT
-          id,
-          file_name,
-          dataset_type,
-          status,
-          consent_attested,
-          consent_source,
-          total_rows,
-          valid_rows,
-          warning_rows,
-          error_rows,
-          imported_customers_count,
-          imported_orders_count,
-          summary,
-          created_at,
-          completed_at
-        FROM public.import_batches
-        WHERE restaurant_id = $1
-        ORDER BY created_at DESC
-        LIMIT 30
+          (
+            SELECT role
+            FROM public.restaurant_members
+            WHERE restaurant_id = $1 AND user_id = $2
+            LIMIT 1
+          ) AS member_role,
+          coalesce(
+            (
+              SELECT json_agg(
+                json_build_object(
+                  'id', sub.id,
+                  'fileName', sub.file_name,
+                  'datasetType', sub.dataset_type,
+                  'status', sub.status,
+                  'consentAttested', sub.consent_attested,
+                  'consentSource', sub.consent_source,
+                  'totalRows', sub.total_rows,
+                  'validRows', sub.valid_rows,
+                  'warningRows', sub.warning_rows,
+                  'errorRows', sub.error_rows,
+                  'importedCustomersCount', sub.imported_customers_count,
+                  'importedOrdersCount', sub.imported_orders_count,
+                  'summary', sub.summary,
+                  'createdAt', sub.created_at,
+                  'completedAt', sub.completed_at
+                )
+                ORDER BY sub.created_at DESC
+              )
+              FROM (
+                SELECT
+                  id,
+                  file_name,
+                  dataset_type,
+                  status,
+                  consent_attested,
+                  consent_source,
+                  total_rows,
+                  valid_rows,
+                  warning_rows,
+                  error_rows,
+                  imported_customers_count,
+                  imported_orders_count,
+                  summary,
+                  created_at,
+                  completed_at
+                FROM public.import_batches
+                WHERE restaurant_id = $1
+                ORDER BY created_at DESC
+                LIMIT 30
+              ) sub
+            ),
+            '[]'::json
+          ) AS batches
         `,
-        [restaurantId],
+        [restaurantId, userId],
       );
-      return result.rows;
+
+      const row = result.rows[0];
+      assertTenantRole(row?.member_role);
+      return { batches: row?.batches ?? [] };
     });
 
-    res.json({
-      batches: batches.map((b) => ({
-        id: b.id,
-        fileName: b.file_name,
-        datasetType: b.dataset_type,
-        status: b.status,
-        consentAttested: b.consent_attested,
-        consentSource: b.consent_source,
-        totalRows: b.total_rows,
-        validRows: b.valid_rows,
-        warningRows: b.warning_rows,
-        errorRows: b.error_rows,
-        importedCustomersCount: b.imported_customers_count,
-        importedOrdersCount: b.imported_orders_count,
-        summary: b.summary,
-        createdAt: b.created_at,
-        completedAt: b.completed_at,
-      })),
-    });
+    res.json(payload);
   }),
 );
 
@@ -142,41 +168,58 @@ importsRouter.get(
 importsRouter.get(
   '/profiles',
   requireAuth,
-  requireRestaurantMember(),
   asyncHandler(async (req, res) => {
-    const { restaurantId } = req.tenant!;
+    const restaurantId = parseTenantRestaurantId(req);
     const userId = req.authUser!.id;
 
-    const profiles = await withRlsContext(userId, async (client) => {
+    const payload = await withRlsContext(userId, async (client) => {
       const result = await client.query<{
-        id: string;
-        name: string;
-        dataset_type: string;
-        column_mappings: Record<string, string>;
-        date_format: string | null;
-        created_at: string;
+        member_role: RestaurantRole | null;
+        profiles: Array<{
+          id: string;
+          name: string;
+          datasetType: string;
+          columnMappings: Record<string, string>;
+          dateFormat: string;
+          createdAt: string;
+        }>;
       }>(
         `
-        SELECT id, name, dataset_type, column_mappings, date_format, created_at
-        FROM public.import_mapping_profiles
-        WHERE restaurant_id = $1
-        ORDER BY name ASC
+        SELECT
+          (
+            SELECT role
+            FROM public.restaurant_members
+            WHERE restaurant_id = $1 AND user_id = $2
+            LIMIT 1
+          ) AS member_role,
+          coalesce(
+            (
+              SELECT json_agg(
+                json_build_object(
+                  'id', p.id,
+                  'name', p.name,
+                  'datasetType', p.dataset_type,
+                  'columnMappings', p.column_mappings,
+                  'dateFormat', coalesce(p.date_format, 'auto'),
+                  'createdAt', p.created_at
+                )
+                ORDER BY p.name ASC
+              )
+              FROM public.import_mapping_profiles p
+              WHERE p.restaurant_id = $1
+            ),
+            '[]'::json
+          ) AS profiles
         `,
-        [restaurantId],
+        [restaurantId, userId],
       );
-      return result.rows;
+
+      const row = result.rows[0];
+      assertTenantRole(row?.member_role);
+      return { profiles: row?.profiles ?? [] };
     });
 
-    res.json({
-      profiles: profiles.map((p) => ({
-        id: p.id,
-        name: p.name,
-        datasetType: p.dataset_type,
-        columnMappings: p.column_mappings,
-        dateFormat: p.date_format ?? 'auto',
-        createdAt: p.created_at,
-      })),
-    });
+    res.json(payload);
   }),
 );
 

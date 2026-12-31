@@ -1,8 +1,10 @@
 import { Download, RefreshCw, Search, ShieldCheck, Trash2, X } from 'lucide-react';
-import React, { useCallback, useEffect, useState } from 'react';
+import { useEffect, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
+import { PageSkeleton } from '../components/PageSkeleton';
 import { apiRequest } from '../lib/api';
 import { useAuth } from '../lib/auth';
+import { invalidateRestaurantCache, useCachedQuery } from '../lib/cache';
 
 interface CustomerRow {
   id: string;
@@ -60,49 +62,49 @@ export function CustomersPage() {
   const [searchParams, setSearchParams] = useSearchParams();
 
   const [search, setSearch] = useState('');
+  const [debouncedSearch, setDebouncedSearch] = useState('');
   const [consentFilter, setConsentFilter] = useState('');
   const [segmentFilter, setSegmentFilter] = useState(() => searchParams.get('segmentKey') ?? '');
   const [page, setPage] = useState(1);
 
-  const [customers, setCustomers] = useState<CustomerRow[]>([]);
-  const [total, setTotal] = useState(0);
-  const [totalPages, setTotalPages] = useState(1);
-  const [loading, setLoading] = useState(true);
   const [recomputing, setRecomputing] = useState(false);
 
   const [selectedDetail, setSelectedDetail] = useState<CustomerDetail | null>(null);
   const [consentSourceInput, setConsentSourceInput] = useState('');
   const [savingConsent, setSavingConsent] = useState(false);
 
-  const fetchCustomers = useCallback(async () => {
-    if (!activeRestaurant || !token) return;
-    setLoading(true);
-    try {
-      const qs = new URLSearchParams({
-        page: String(page),
-        pageSize: '25',
-      });
-      if (search.trim()) qs.set('search', search.trim());
-      if (consentFilter) qs.set('consentStatus', consentFilter);
-      if (segmentFilter) qs.set('segmentKey', segmentFilter);
-
-      const res = await apiRequest<{
-        total: number;
-        totalPages: number;
-        customers: CustomerRow[];
-      }>(`/api/v1/restaurants/${activeRestaurant.id}/customers?${qs.toString()}`, { token });
-
-      setCustomers(res.customers);
-      setTotal(res.total);
-      setTotalPages(res.totalPages);
-    } finally {
-      setLoading(false);
-    }
-  }, [activeRestaurant, token, page, search, consentFilter, segmentFilter]);
-
   useEffect(() => {
-    void fetchCustomers();
-  }, [fetchCustomers]);
+    const timer = window.setTimeout(() => {
+      setDebouncedSearch(search.trim());
+    }, 250);
+    return () => window.clearTimeout(timer);
+  }, [search]);
+
+  const qs = new URLSearchParams({
+    page: String(page),
+    pageSize: '25',
+  });
+  if (debouncedSearch) qs.set('search', debouncedSearch);
+  if (consentFilter) qs.set('consentStatus', consentFilter);
+  if (segmentFilter) qs.set('segmentKey', segmentFilter);
+  const queryString = qs.toString();
+
+  const { data: listData, loading, reload: fetchCustomers } = useCachedQuery<{
+    total: number;
+    totalPages: number;
+    customers: CustomerRow[];
+  }>(
+    activeRestaurant ? `r:${activeRestaurant.id}:customers:${queryString}` : null,
+    () =>
+      apiRequest(`/api/v1/restaurants/${activeRestaurant!.id}/customers?${queryString}`, {
+        token,
+      }),
+    { enabled: Boolean(activeRestaurant && token), staleTimeMs: 30_000 },
+  );
+
+  const customers = listData?.customers ?? [];
+  const total = listData?.total ?? 0;
+  const totalPages = listData?.totalPages ?? 1;
 
   async function openCustomerDetail(customerId: string) {
     if (!activeRestaurant || !token) return;
@@ -131,6 +133,7 @@ export function CustomersPage() {
           },
         },
       );
+      invalidateRestaurantCache(activeRestaurant.id);
       await Promise.all([openCustomerDetail(selectedDetail.customer.id), fetchCustomers()]);
     } finally {
       setSavingConsent(false);
@@ -145,6 +148,7 @@ export function CustomersPage() {
         `/api/v1/restaurants/${activeRestaurant.id}/customers/recompute-intelligence`,
         { method: 'POST', token },
       );
+      invalidateRestaurantCache(activeRestaurant.id);
       await fetchCustomers();
     } finally {
       setRecomputing(false);
@@ -182,6 +186,7 @@ export function CustomersPage() {
       { method: 'DELETE', token },
     );
     setSelectedDetail(null);
+    invalidateRestaurantCache(activeRestaurant.id);
     await fetchCustomers();
   }
 
@@ -259,8 +264,10 @@ export function CustomersPage() {
       </div>
 
       <div className="rounded-2xl border border-[#E8DFD3] bg-white overflow-hidden">
-        {loading ? (
-          <div className="p-6 text-sm text-[#7B6859]">Loading customer directory...</div>
+        {loading && customers.length === 0 ? (
+          <div className="p-6">
+            <PageSkeleton cards={0} rows={6} />
+          </div>
         ) : customers.length === 0 ? (
           <div className="p-8 text-center text-sm text-[#7B6859]">
             No matching customers found. Upload a dataset in Data Imports to get started.

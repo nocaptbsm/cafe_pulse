@@ -1,10 +1,14 @@
-import { createCampaignSchema, estimateAudienceSchema } from '@cafepulse/shared';
+import { createCampaignSchema, estimateAudienceSchema, type RestaurantRole } from '@cafepulse/shared';
 import { Router } from 'express';
 import { z } from 'zod';
 import { withRlsContext, withSystemContext } from '../db/pool.js';
 import { AppError, asyncHandler } from '../lib/errors.js';
 import { requireAuth } from '../middleware/auth.js';
-import { requireRestaurantMember } from '../middleware/tenant.js';
+import {
+  assertTenantRole,
+  parseTenantRestaurantId,
+  requireRestaurantMember,
+} from '../middleware/tenant.js';
 import {
   dispatchCampaignMessages,
   estimateCampaignAudience,
@@ -36,113 +40,138 @@ campaignsRouter.post(
 campaignsRouter.get(
   '/',
   requireAuth,
-  requireRestaurantMember(),
   asyncHandler(async (req, res) => {
-    const { restaurantId } = req.tenant!;
+    const restaurantId = parseTenantRestaurantId(req);
     const userId = req.authUser!.id;
 
-    const campaigns = await withRlsContext(userId, async (client) => {
+    const payload = await withRlsContext(userId, async (client) => {
       const result = await client.query<{
-        id: string;
-        name: string;
-        status: string;
-        scheduled_at: string | null;
-        started_at: string | null;
-        completed_at: string | null;
-        audience_total_count: number;
-        audience_eligible_count: number;
-        segment_name: string | null;
-        template_name: string | null;
-        coupon_code: string | null;
-        queued_count: string;
-        sent_count: string;
-        delivered_count: string;
-        read_count: string;
-        failed_count: string;
-        skipped_count: string;
-        redemption_count: string;
-        created_at: string;
+        member_role: RestaurantRole | null;
+        campaigns: Array<{
+          id: string;
+          name: string;
+          status: string;
+          scheduledAt: string | null;
+          startedAt: string | null;
+          completedAt: string | null;
+          audienceTotalCount: number;
+          audienceEligibleCount: number;
+          segmentName: string;
+          templateName: string | null;
+          couponCode: string | null;
+          stats: {
+            queued: number;
+            sent: number;
+            delivered: number;
+            read: number;
+            failed: number;
+            skipped: number;
+            redemptions: number;
+          };
+          createdAt: string;
+        }>;
       }>(
         `
-        SELECT
-          c.id,
-          c.name,
-          c.status,
-          c.scheduled_at,
-          c.started_at,
-          c.completed_at,
-          c.audience_total_count,
-          c.audience_eligible_count,
-          seg.name AS segment_name,
-          tpl.name AS template_name,
-          cp.code AS coupon_code,
-          coalesce(ml_stats.queued_count, 0)::text AS queued_count,
-          coalesce(ml_stats.sent_count, 0)::text AS sent_count,
-          coalesce(ml_stats.delivered_count, 0)::text AS delivered_count,
-          coalesce(ml_stats.read_count, 0)::text AS read_count,
-          coalesce(ml_stats.failed_count, 0)::text AS failed_count,
-          coalesce(ml_stats.skipped_count, 0)::text AS skipped_count,
-          coalesce(cp_stats.redemption_count, 0)::text AS redemption_count,
-          c.created_at
-        FROM public.campaigns c
-        LEFT JOIN public.customer_segments seg ON seg.id = c.segment_id
-        LEFT JOIN public.message_templates tpl ON tpl.id = c.template_id
-        LEFT JOIN LATERAL (
-          SELECT id, code
-          FROM public.coupons
-          WHERE campaign_id = c.id
-          ORDER BY created_at ASC
+        WITH membership AS (
+          SELECT role
+          FROM public.restaurant_members
+          WHERE restaurant_id = $1 AND user_id = $2
           LIMIT 1
-        ) cp ON true
-        LEFT JOIN LATERAL (
-          SELECT
-            count(*) FILTER (WHERE status = 'queued') AS queued_count,
-            count(*) FILTER (WHERE status IN ('sent', 'delivered', 'read')) AS sent_count,
-            count(*) FILTER (WHERE status IN ('delivered', 'read')) AS delivered_count,
-            count(*) FILTER (WHERE status = 'read') AS read_count,
-            count(*) FILTER (WHERE status = 'failed') AS failed_count,
-            count(*) FILTER (WHERE status IN ('skipped_opt_out', 'skipped_cooldown')) AS skipped_count
-          FROM public.message_logs ml
-          WHERE ml.campaign_id = c.id
-        ) ml_stats ON true
-        LEFT JOIN LATERAL (
-          SELECT count(*) AS redemption_count
-          FROM public.coupon_redemptions cr
-          WHERE cr.coupon_id = cp.id
-        ) cp_stats ON true
-        WHERE c.restaurant_id = $1
-        ORDER BY c.created_at DESC
+        ),
+        camp_list AS (
+          SELECT coalesce(
+            json_agg(
+              json_build_object(
+                'id', sub.id,
+                'name', sub.name,
+                'status', sub.status,
+                'scheduledAt', sub.scheduled_at,
+                'startedAt', sub.started_at,
+                'completedAt', sub.completed_at,
+                'audienceTotalCount', sub.audience_total_count,
+                'audienceEligibleCount', sub.audience_eligible_count,
+                'segmentName', coalesce(sub.segment_name, 'All Customers'),
+                'templateName', sub.template_name,
+                'couponCode', sub.coupon_code,
+                'stats', json_build_object(
+                  'queued', sub.queued_count,
+                  'sent', sub.sent_count,
+                  'delivered', sub.delivered_count,
+                  'read', sub.read_count,
+                  'failed', sub.failed_count,
+                  'skipped', sub.skipped_count,
+                  'redemptions', sub.redemption_count
+                ),
+                'createdAt', sub.created_at
+              )
+              ORDER BY sub.created_at DESC
+            ),
+            '[]'::json
+          ) AS items
+          FROM (
+            SELECT
+              c.id,
+              c.name,
+              c.status,
+              c.scheduled_at,
+              c.started_at,
+              c.completed_at,
+              c.audience_total_count,
+              c.audience_eligible_count,
+              seg.name AS segment_name,
+              tpl.name AS template_name,
+              cp.code AS coupon_code,
+              coalesce(ml_stats.queued_count, 0)::int AS queued_count,
+              coalesce(ml_stats.sent_count, 0)::int AS sent_count,
+              coalesce(ml_stats.delivered_count, 0)::int AS delivered_count,
+              coalesce(ml_stats.read_count, 0)::int AS read_count,
+              coalesce(ml_stats.failed_count, 0)::int AS failed_count,
+              coalesce(ml_stats.skipped_count, 0)::int AS skipped_count,
+              coalesce(cp_stats.redemption_count, 0)::int AS redemption_count,
+              c.created_at
+            FROM public.campaigns c
+            LEFT JOIN public.customer_segments seg ON seg.id = c.segment_id
+            LEFT JOIN public.message_templates tpl ON tpl.id = c.template_id
+            LEFT JOIN LATERAL (
+              SELECT id, code
+              FROM public.coupons
+              WHERE campaign_id = c.id
+              ORDER BY created_at ASC
+              LIMIT 1
+            ) cp ON true
+            LEFT JOIN LATERAL (
+              SELECT
+                count(*) FILTER (WHERE status = 'queued') AS queued_count,
+                count(*) FILTER (WHERE status IN ('sent', 'delivered', 'read')) AS sent_count,
+                count(*) FILTER (WHERE status IN ('delivered', 'read')) AS delivered_count,
+                count(*) FILTER (WHERE status = 'read') AS read_count,
+                count(*) FILTER (WHERE status = 'failed') AS failed_count,
+                count(*) FILTER (WHERE status IN ('skipped_opt_out', 'skipped_cooldown')) AS skipped_count
+              FROM public.message_logs ml
+              WHERE ml.campaign_id = c.id
+            ) ml_stats ON true
+            LEFT JOIN LATERAL (
+              SELECT count(*) AS redemption_count
+              FROM public.coupon_redemptions cr
+              WHERE cr.coupon_id = cp.id
+            ) cp_stats ON true
+            WHERE c.restaurant_id = $1
+            ORDER BY c.created_at DESC
+          ) sub
+        )
+        SELECT
+          (SELECT role FROM membership) AS member_role,
+          (SELECT items FROM camp_list) AS campaigns
         `,
-        [restaurantId],
+        [restaurantId, userId],
       );
-      return result.rows;
+
+      const row = result.rows[0];
+      assertTenantRole(row?.member_role);
+      return { campaigns: row?.campaigns ?? [] };
     });
 
-    res.json({
-      campaigns: campaigns.map((c) => ({
-        id: c.id,
-        name: c.name,
-        status: c.status,
-        scheduledAt: c.scheduled_at,
-        startedAt: c.started_at,
-        completedAt: c.completed_at,
-        audienceTotalCount: c.audience_total_count,
-        audienceEligibleCount: c.audience_eligible_count,
-        segmentName: c.segment_name ?? 'All Customers',
-        templateName: c.template_name,
-        couponCode: c.coupon_code,
-        stats: {
-          queued: Number(c.queued_count),
-          sent: Number(c.sent_count),
-          delivered: Number(c.delivered_count),
-          read: Number(c.read_count),
-          failed: Number(c.failed_count),
-          skipped: Number(c.skipped_count),
-          redemptions: Number(c.redemption_count),
-        },
-        createdAt: c.created_at,
-      })),
-    });
+    res.json(payload);
   }),
 );
 

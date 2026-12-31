@@ -16,6 +16,7 @@ export async function initQueue(): Promise<PgBoss> {
   const boss = new PgBoss({
     connectionString: env.DATABASE_URL,
     ssl: getPgSslConfig(env.DATABASE_URL),
+    max: 2,
   });
 
   boss.on('error', (err) => {

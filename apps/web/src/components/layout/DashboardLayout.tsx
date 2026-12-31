@@ -17,6 +17,7 @@ import {
 import React from 'react';
 import { NavLink, useNavigate } from 'react-router-dom';
 import { useAuth } from '../../lib/auth';
+import { prefetchRoute } from '../../lib/routes';
 
 const NAV_ITEMS = [
   { to: '/overview', label: 'Overview', icon: LayoutDashboard, badge: null },
@@ -70,6 +71,7 @@ export function DashboardLayout({ children }: { children: React.ReactNode }) {
             </div>
             <button
               type="button"
+              onMouseEnter={() => prefetchRoute('/onboarding')}
               onClick={() => navigate('/onboarding')}
               className="mt-2 inline-flex items-center gap-1.5 text-xs font-medium text-[#9A4A17] hover:text-[#78350F] transition-colors"
             >
@@ -85,6 +87,8 @@ export function DashboardLayout({ children }: { children: React.ReactNode }) {
                 <NavLink
                   key={item.to}
                   to={item.to}
+                  onMouseEnter={() => prefetchRoute(item.to)}
+                  onFocus={() => prefetchRoute(item.to)}
                   className={({ isActive }) =>
                     `flex items-center justify-between rounded-xl px-3 py-2.5 text-sm font-medium transition-all ${
                       isActive
@@ -108,6 +112,8 @@ export function DashboardLayout({ children }: { children: React.ReactNode }) {
             {user?.isPlatformAdmin && (
               <NavLink
                 to="/admin"
+                onMouseEnter={() => prefetchRoute('/admin')}
+                onFocus={() => prefetchRoute('/admin')}
                 className={({ isActive }) =>
                   `flex items-center justify-between rounded-xl px-3 py-2.5 text-sm font-medium transition-all ${
                     isActive

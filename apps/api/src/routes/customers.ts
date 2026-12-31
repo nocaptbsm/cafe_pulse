@@ -2,13 +2,18 @@ import {
   customerListQuerySchema,
   dpdpEraseQuerySchema,
   recordConsentSchema,
+  type RestaurantRole,
 } from '@cafepulse/shared';
 import { Router } from 'express';
 import { z } from 'zod';
 import { withRlsContext } from '../db/pool.js';
 import { AppError, asyncHandler } from '../lib/errors.js';
 import { requireAuth } from '../middleware/auth.js';
-import { requireRestaurantMember } from '../middleware/tenant.js';
+import {
+  assertTenantRole,
+  parseTenantRestaurantId,
+  requireRestaurantMember,
+} from '../middleware/tenant.js';
 import { recomputeRestaurantIntelligence } from '../services/intelligenceEngine.js';
 
 export const customersRouter = Router({ mergeParams: true });
@@ -18,16 +23,15 @@ const customerIdSchema = z.string().uuid();
 customersRouter.get(
   '/',
   requireAuth,
-  requireRestaurantMember(),
   asyncHandler(async (req, res) => {
-    const { restaurantId } = req.tenant!;
+    const restaurantId = parseTenantRestaurantId(req);
     const userId = req.authUser!.id;
     const query = customerListQuerySchema.parse(req.query);
 
     const offset = (query.page - 1) * query.pageSize;
 
     const payload = await withRlsContext(userId, async (client) => {
-      const params: unknown[] = [restaurantId];
+      const params: unknown[] = [restaurantId, userId];
       const conditions: string[] = ['c.restaurant_id = $1'];
 
       if (query.search) {
@@ -48,75 +52,98 @@ customersRouter.get(
         conditions.push(`c.analytics_scope = $${params.length}`);
       }
 
+      const needsMetricsJoinForCount = Boolean(query.segmentKey);
       if (query.segmentKey) {
         params.push(query.segmentKey);
         conditions.push(`cm.segment_key = $${params.length}`);
       }
 
       const whereClause = conditions.join(' AND ');
-
-      const countRes = await client.query<{ total: string }>(
-        `
-        SELECT count(*)::text AS total
-        FROM public.customers c
-        LEFT JOIN public.customer_metrics cm ON cm.customer_id = c.id
-        WHERE ${whereClause}
-        `,
-        params,
-      );
+      const countJoin = needsMetricsJoinForCount
+        ? 'LEFT JOIN public.customer_metrics cm ON cm.customer_id = c.id'
+        : '';
 
       const listParams = [...params, query.pageSize, offset];
-      const rowsRes = await client.query<{
-        id: string;
-        full_name: string | null;
-        phone_e164: string;
-        email: string | null;
-        birthday: string | null;
-        analytics_scope: 'basic_only' | 'transactions';
-        consent_status: 'opted_in' | 'pending' | 'opted_out';
-        created_at: string;
-        total_spent: string | null;
-        order_count: number | null;
-        aov: string | null;
-        last_order_at: string | null;
-        recency_days: number | null;
-        rfm_score: string | null;
-        segment_key: string | null;
+      const limitIdx = listParams.length - 1;
+      const offsetIdx = listParams.length;
+
+      const combinedRes = await client.query<{
+        member_role: RestaurantRole | null;
+        total: number;
+        rows: Array<{
+          id: string;
+          full_name: string | null;
+          phone_e164: string;
+          email: string | null;
+          birthday: string | null;
+          analytics_scope: 'basic_only' | 'transactions';
+          consent_status: 'opted_in' | 'pending' | 'opted_out';
+          created_at: string;
+          total_spent: string | null;
+          order_count: number | null;
+          aov: string | null;
+          last_order_at: string | null;
+          recency_days: number | null;
+          rfm_score: string | null;
+          segment_key: string | null;
+        }>;
       }>(
         `
+        WITH membership AS (
+          SELECT role
+          FROM public.restaurant_members
+          WHERE restaurant_id = $1 AND user_id = $2
+          LIMIT 1
+        ),
+        tot AS (
+          SELECT count(*)::int AS total
+          FROM public.customers c
+          ${countJoin}
+          WHERE ${whereClause}
+        ),
+        paged AS (
+          SELECT
+            row_number() OVER (ORDER BY cm.last_order_at DESC NULLS LAST, c.created_at DESC) AS rn,
+            c.id,
+            c.full_name,
+            c.phone_e164,
+            c.email,
+            c.birthday::text AS birthday,
+            c.analytics_scope,
+            c.consent_status,
+            c.created_at,
+            cm.total_spent::text AS total_spent,
+            cm.order_count,
+            cm.aov::text AS aov,
+            cm.last_order_at,
+            cm.recency_days,
+            cm.rfm_score,
+            cm.segment_key
+          FROM public.customers c
+          LEFT JOIN public.customer_metrics cm ON cm.customer_id = c.id
+          WHERE ${whereClause}
+          ORDER BY cm.last_order_at DESC NULLS LAST, c.created_at DESC
+          LIMIT $${limitIdx} OFFSET $${offsetIdx}
+        )
         SELECT
-          c.id,
-          c.full_name,
-          c.phone_e164,
-          c.email,
-          c.birthday::text AS birthday,
-          c.analytics_scope,
-          c.consent_status,
-          c.created_at,
-          cm.total_spent::text AS total_spent,
-          cm.order_count,
-          cm.aov::text AS aov,
-          cm.last_order_at,
-          cm.recency_days,
-          cm.rfm_score,
-          cm.segment_key
-        FROM public.customers c
-        LEFT JOIN public.customer_metrics cm ON cm.customer_id = c.id
-        WHERE ${whereClause}
-        ORDER BY cm.last_order_at DESC NULLS LAST, c.created_at DESC
-        LIMIT $${listParams.length - 1} OFFSET $${listParams.length}
+          (SELECT role FROM membership) AS member_role,
+          (SELECT total FROM tot) AS total,
+          coalesce((SELECT json_agg(p ORDER BY p.rn) FROM paged p), '[]'::json) AS rows
         `,
         listParams,
       );
 
-      const total = Number(countRes.rows[0]?.total ?? '0');
+      const resRow = combinedRes.rows[0];
+      assertTenantRole(resRow?.member_role);
+
+      const total = resRow?.total ?? 0;
 
       return {
         total,
         page: query.page,
         pageSize: query.pageSize,
         totalPages: Math.max(1, Math.ceil(total / query.pageSize)),
-        customers: rowsRes.rows.map((row) => ({
+        customers: (resRow?.rows ?? []).map((row) => ({
           id: row.id,
           fullName: row.full_name,
           phoneE164: row.phone_e164,
@@ -164,9 +191,8 @@ customersRouter.post(
 customersRouter.get(
   '/:customerId',
   requireAuth,
-  requireRestaurantMember(),
   asyncHandler(async (req, res) => {
-    const { restaurantId } = req.tenant!;
+    const restaurantId = parseTenantRestaurantId(req);
     const userId = req.authUser!.id;
     const parsedId = customerIdSchema.safeParse(req.params.customerId);
     if (!parsedId.success) {
@@ -174,116 +200,163 @@ customersRouter.get(
     }
 
     const detail = await withRlsContext(userId, async (client) => {
-      const custRes = await client.query<{
-        id: string;
-        external_customer_id: string | null;
-        full_name: string | null;
-        phone_e164: string;
-        email: string | null;
-        birthday: string | null;
-        analytics_scope: 'basic_only' | 'transactions';
-        consent_status: 'opted_in' | 'pending' | 'opted_out';
-        last_marketing_sent_at: string | null;
-        created_at: string;
-        total_spent: string | null;
-        order_count: number | null;
-        aov: string | null;
-        first_order_at: string | null;
-        last_order_at: string | null;
-        recency_days: number | null;
-        rfm_r: number | null;
-        rfm_f: number | null;
-        rfm_m: number | null;
-        rfm_score: string | null;
-        segment_key: string | null;
+      const combined = await client.query<{
+        member_role: RestaurantRole | null;
+        customer_row: {
+          id: string;
+          external_customer_id: string | null;
+          full_name: string | null;
+          phone_e164: string;
+          email: string | null;
+          birthday: string | null;
+          analytics_scope: 'basic_only' | 'transactions';
+          consent_status: 'opted_in' | 'pending' | 'opted_out';
+          last_marketing_sent_at: string | null;
+          created_at: string;
+          total_spent: string | null;
+          order_count: number | null;
+          aov: string | null;
+          first_order_at: string | null;
+          last_order_at: string | null;
+          recency_days: number | null;
+          rfm_r: number | null;
+          rfm_f: number | null;
+          rfm_m: number | null;
+          rfm_score: string | null;
+          segment_key: string | null;
+        } | null;
+        orders: Array<{
+          id: string;
+          externalOrderId: string | null;
+          orderDate: string;
+          orderAmount: number;
+          currencyCode: string;
+          couponCodeUsed: string | null;
+          items: Array<{ itemName: string; quantity: number }>;
+        }>;
+        consents: Array<{
+          id: string;
+          status: string;
+          source: string;
+          purpose: string;
+          evidenceNote: string | null;
+          recordedAt: string;
+          withdrawnAt: string | null;
+        }>;
       }>(
         `
+        WITH membership AS (
+          SELECT role
+          FROM public.restaurant_members
+          WHERE restaurant_id = $2 AND user_id = $3
+          LIMIT 1
+        ),
+        cust AS (
+          SELECT
+            c.id,
+            c.external_customer_id,
+            c.full_name,
+            c.phone_e164,
+            c.email,
+            c.birthday::text AS birthday,
+            c.analytics_scope,
+            c.consent_status,
+            c.last_marketing_sent_at,
+            c.created_at,
+            cm.total_spent::text AS total_spent,
+            cm.order_count,
+            cm.aov::text AS aov,
+            cm.first_order_at,
+            cm.last_order_at,
+            cm.recency_days,
+            cm.rfm_r,
+            cm.rfm_f,
+            cm.rfm_m,
+            cm.rfm_score,
+            cm.segment_key
+          FROM public.customers c
+          LEFT JOIN public.customer_metrics cm ON cm.customer_id = c.id
+          WHERE c.id = $1 AND c.restaurant_id = $2
+          LIMIT 1
+        ),
+        ord AS (
+          SELECT coalesce(
+            json_agg(
+              json_build_object(
+                'id', sub.id,
+                'externalOrderId', sub.external_order_id,
+                'orderDate', sub.order_date,
+                'orderAmount', sub.order_amount,
+                'currencyCode', sub.currency_code,
+                'couponCodeUsed', sub.coupon_code_used,
+                'items', sub.items
+              )
+              ORDER BY sub.order_date DESC
+            ),
+            '[]'::json
+          ) AS items
+          FROM (
+            SELECT
+              o.id,
+              o.external_order_id,
+              o.order_date,
+              o.order_amount::float8 AS order_amount,
+              trim(o.currency_code) AS currency_code,
+              o.coupon_code_used,
+              coalesce(
+                json_agg(
+                  json_build_object('itemName', oi.item_name, 'quantity', oi.quantity)
+                ) FILTER (WHERE oi.id IS NOT NULL),
+                '[]'::json
+              ) AS items
+            FROM public.orders o
+            LEFT JOIN public.order_items oi ON oi.order_id = o.id
+            WHERE o.customer_id = $1 AND o.restaurant_id = $2
+            GROUP BY o.id
+            ORDER BY o.order_date DESC
+            LIMIT 50
+          ) sub
+        ),
+        cons AS (
+          SELECT coalesce(
+            json_agg(
+              json_build_object(
+                'id', sub.id,
+                'status', sub.status,
+                'source', sub.source,
+                'purpose', sub.purpose,
+                'evidenceNote', sub.evidence_note,
+                'recordedAt', sub.recorded_at,
+                'withdrawnAt', sub.withdrawn_at
+              )
+              ORDER BY sub.recorded_at DESC
+            ),
+            '[]'::json
+          ) AS items
+          FROM (
+            SELECT id, status, source, purpose, evidence_note, recorded_at, withdrawn_at
+            FROM public.customer_consents
+            WHERE customer_id = $1 AND restaurant_id = $2
+            ORDER BY recorded_at DESC
+            LIMIT 25
+          ) sub
+        )
         SELECT
-          c.id,
-          c.external_customer_id,
-          c.full_name,
-          c.phone_e164,
-          c.email,
-          c.birthday::text AS birthday,
-          c.analytics_scope,
-          c.consent_status,
-          c.last_marketing_sent_at,
-          c.created_at,
-          cm.total_spent::text AS total_spent,
-          cm.order_count,
-          cm.aov::text AS aov,
-          cm.first_order_at,
-          cm.last_order_at,
-          cm.recency_days,
-          cm.rfm_r,
-          cm.rfm_f,
-          cm.rfm_m,
-          cm.rfm_score,
-          cm.segment_key
-        FROM public.customers c
-        LEFT JOIN public.customer_metrics cm ON cm.customer_id = c.id
-        WHERE c.id = $1 AND c.restaurant_id = $2
-        LIMIT 1
+          (SELECT role FROM membership) AS member_role,
+          (SELECT row_to_json(cust) FROM cust) AS customer_row,
+          (SELECT items FROM ord) AS orders,
+          (SELECT items FROM cons) AS consents
         `,
-        [parsedId.data, restaurantId],
+        [parsedId.data, restaurantId, userId],
       );
 
-      const c = custRes.rows[0];
+      const resRow = combined.rows[0];
+      assertTenantRole(resRow?.member_role);
+
+      const c = resRow?.customer_row;
       if (!c) {
         throw new AppError(404, 'CUSTOMER_NOT_FOUND', 'Customer record not found');
       }
-
-      const ordersRes = await client.query<{
-        id: string;
-        external_order_id: string | null;
-        order_date: string;
-        order_amount: string;
-        currency_code: string;
-        coupon_code_used: string | null;
-        items: Array<{ itemName: string; quantity: number }>;
-      }>(
-        `
-        SELECT
-          o.id,
-          o.external_order_id,
-          o.order_date,
-          o.order_amount::text AS order_amount,
-          o.currency_code,
-          o.coupon_code_used,
-          coalesce(
-            json_agg(
-              json_build_object('itemName', oi.item_name, 'quantity', oi.quantity)
-            ) FILTER (WHERE oi.id IS NOT NULL),
-            '[]'::json
-          ) AS items
-        FROM public.orders o
-        LEFT JOIN public.order_items oi ON oi.order_id = o.id
-        WHERE o.customer_id = $1 AND o.restaurant_id = $2
-        GROUP BY o.id
-        ORDER BY o.order_date DESC
-        LIMIT 50
-        `,
-        [parsedId.data, restaurantId],
-      );
-
-      const consentsRes = await client.query<{
-        id: string;
-        status: string;
-        source: string;
-        purpose: string;
-        evidence_note: string | null;
-        recorded_at: string;
-        withdrawn_at: string | null;
-      }>(
-        `
-        SELECT id, status, source, purpose, evidence_note, recorded_at, withdrawn_at
-        FROM public.customer_consents
-        WHERE customer_id = $1 AND restaurant_id = $2
-        ORDER BY recorded_at DESC
-        LIMIT 25
-        `,
-        [parsedId.data, restaurantId],
-      );
 
       return {
         customer: {
@@ -314,24 +387,8 @@ customersRouter.get(
                 }
               : null,
         },
-        orders: ordersRes.rows.map((o) => ({
-          id: o.id,
-          externalOrderId: o.external_order_id,
-          orderDate: o.order_date,
-          orderAmount: Number(o.order_amount),
-          currencyCode: o.currency_code.trim(),
-          couponCodeUsed: o.coupon_code_used,
-          items: o.items,
-        })),
-        consentHistory: consentsRes.rows.map((ch) => ({
-          id: ch.id,
-          status: ch.status,
-          source: ch.source,
-          purpose: ch.purpose,
-          evidenceNote: ch.evidence_note,
-          recordedAt: ch.recorded_at,
-          withdrawnAt: ch.withdrawn_at,
-        })),
+        orders: resRow!.orders,
+        consentHistory: resRow!.consents,
       };
     });
 

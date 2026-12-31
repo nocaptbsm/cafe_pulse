@@ -2,6 +2,7 @@ import { Pool, type PoolClient } from 'pg';
 import { env } from '../config/env.js';
 
 let sharedPool: Pool | null = null;
+const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 export function getPgSslConfig(databaseUrl: string): { rejectUnauthorized: boolean } | undefined {
   const isLocal =
@@ -16,9 +17,17 @@ export function getPgSslConfig(databaseUrl: string): { rejectUnauthorized: boole
 
 export function getPool(databaseUrl = env.DATABASE_URL): Pool {
   if (!sharedPool || databaseUrl !== env.DATABASE_URL) {
+    const isTest = env.NODE_ENV === 'test';
+    const isServerless = Boolean(process.env.VERCEL);
     const pool = new Pool({
       connectionString: databaseUrl,
       ssl: getPgSslConfig(databaseUrl),
+      max: isServerless ? 3 : 10,
+      idleTimeoutMillis: isTest ? 1_000 : isServerless ? 20_000 : 180_000,
+      connectionTimeoutMillis: 15_000,
+      allowExitOnIdle: isTest,
+      keepAlive: !isTest,
+      keepAliveInitialDelayMillis: 10_000,
     });
     if (databaseUrl === env.DATABASE_URL) {
       sharedPool = pool;
@@ -44,19 +53,20 @@ export async function withRlsContext<T>(
   fn: (client: PoolClient) => Promise<T>,
   pool: Pool = getPool(),
 ): Promise<T> {
+  if (!UUID_REGEX.test(userId)) {
+    throw new Error('Invalid authenticated user UUID for RLS context');
+  }
   const client = await pool.connect();
   try {
-    await client.query('BEGIN');
-    await client.query('SET LOCAL ROLE authenticated');
+    // Batch BEGIN + SET LOCAL ROLE + claim config into a single network round-trip.
     await client.query(
-      "SELECT set_config('request.jwt.claim.sub', $1, true), set_config('request.jwt.claim.role', 'authenticated', true)",
-      [userId],
+      `BEGIN; SET LOCAL ROLE authenticated; SELECT set_config('request.jwt.claim.sub', '${userId}', true), set_config('request.jwt.claim.role', 'authenticated', true);`,
     );
     const result = await fn(client);
     await client.query('COMMIT');
     return result;
   } catch (err) {
-    await client.query('ROLLBACK');
+    await client.query('ROLLBACK').catch(() => {});
     throw err;
   } finally {
     client.release();

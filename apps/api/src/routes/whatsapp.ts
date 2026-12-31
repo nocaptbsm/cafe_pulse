@@ -4,13 +4,18 @@ import {
   simulateWebhookSchema,
   testSendSchema,
   whatsappConfigSchema,
+  type RestaurantRole,
 } from '@cafepulse/shared';
 import { Router } from 'express';
 import { withRlsContext } from '../db/pool.js';
 import { encryptSecret, hashToken } from '../lib/crypto.js';
 import { AppError, asyncHandler } from '../lib/errors.js';
 import { requireAuth } from '../middleware/auth.js';
-import { requireRestaurantMember } from '../middleware/tenant.js';
+import {
+  assertTenantRole,
+  parseTenantRestaurantId,
+  requireRestaurantMember,
+} from '../middleware/tenant.js';
 import {
   applyMetaWebhookPayload,
   recordCustomerOptOut,
@@ -26,63 +31,79 @@ export const whatsappRouter = Router({ mergeParams: true });
 whatsappRouter.get(
   '/',
   requireAuth,
-  requireRestaurantMember(),
   asyncHandler(async (req, res) => {
-    const { restaurantId } = req.tenant!;
+    const restaurantId = parseTenantRestaurantId(req);
     const userId = req.authUser!.id;
 
-    const account = await withRlsContext(userId, async (client) => {
+    const payload = await withRlsContext(userId, async (client) => {
       const result = await client.query<{
-        id: string;
-        provider_mode: string;
-        waba_id: string | null;
-        phone_number_id: string | null;
-        display_phone_number: string | null;
-        encrypted_access_token: string | null;
-        webhook_verify_token_hash: string | null;
-        connection_status: string;
-        last_verified_at: string | null;
+        member_role: RestaurantRole | null;
+        wa: {
+          id: string;
+          provider_mode: string;
+          waba_id: string | null;
+          phone_number_id: string | null;
+          display_phone_number: string | null;
+          has_access_token: boolean;
+          has_webhook_verify_token: boolean;
+          connection_status: string;
+          last_verified_at: string | null;
+        } | null;
       }>(
         `
         SELECT
-          id,
-          provider_mode,
-          waba_id,
-          phone_number_id,
-          display_phone_number,
-          encrypted_access_token,
-          webhook_verify_token_hash,
-          connection_status,
-          last_verified_at
-        FROM public.whatsapp_accounts
-        WHERE restaurant_id = $1
-        LIMIT 1
+          (
+            SELECT role
+            FROM public.restaurant_members
+            WHERE restaurant_id = $1 AND user_id = $2
+            LIMIT 1
+          ) AS member_role,
+          (
+            SELECT json_build_object(
+              'id', id,
+              'provider_mode', provider_mode,
+              'waba_id', waba_id,
+              'phone_number_id', phone_number_id,
+              'display_phone_number', display_phone_number,
+              'has_access_token', (encrypted_access_token IS NOT NULL),
+              'has_webhook_verify_token', (webhook_verify_token_hash IS NOT NULL),
+              'connection_status', connection_status,
+              'last_verified_at', last_verified_at
+            )
+            FROM public.whatsapp_accounts
+            WHERE restaurant_id = $1
+            LIMIT 1
+          ) AS wa
         `,
-        [restaurantId],
+        [restaurantId, userId],
       );
-      return result.rows[0];
+
+      const row = result.rows[0];
+      assertTenantRole(row?.member_role);
+      const account = row?.wa;
+      return {
+        whatsapp: account
+          ? {
+              id: account.id,
+              providerMode: account.provider_mode,
+              wabaId: account.waba_id,
+              phoneNumberId: account.phone_number_id,
+              displayPhoneNumber: account.display_phone_number,
+              hasAccessToken: account.has_access_token,
+              hasWebhookVerifyToken: account.has_webhook_verify_token,
+              connectionStatus: account.connection_status,
+              lastVerifiedAt: account.last_verified_at,
+            }
+          : {
+              providerMode: 'mock',
+              connectionStatus: 'not_configured',
+              hasAccessToken: false,
+              hasWebhookVerifyToken: false,
+            },
+      };
     });
 
-    res.json({
-      whatsapp: account
-        ? {
-            id: account.id,
-            providerMode: account.provider_mode,
-            wabaId: account.waba_id,
-            phoneNumberId: account.phone_number_id,
-            displayPhoneNumber: account.display_phone_number,
-            hasAccessToken: Boolean(account.encrypted_access_token),
-            hasWebhookVerifyToken: Boolean(account.webhook_verify_token_hash),
-            connectionStatus: account.connection_status,
-            lastVerifiedAt: account.last_verified_at,
-          }
-        : {
-            providerMode: 'mock',
-            connectionStatus: 'not_configured',
-            hasAccessToken: false,
-            hasWebhookVerifyToken: false,
-          },
-    });
+    res.json(payload);
   }),
 );
 
@@ -203,45 +224,62 @@ whatsappRouter.put(
 whatsappRouter.get(
   '/templates',
   requireAuth,
-  requireRestaurantMember(),
   asyncHandler(async (req, res) => {
-    const { restaurantId } = req.tenant!;
+    const restaurantId = parseTenantRestaurantId(req);
     const userId = req.authUser!.id;
 
-    const templates = await withRlsContext(userId, async (client) => {
+    const payload = await withRlsContext(userId, async (client) => {
       const result = await client.query<{
-        id: string;
-        name: string;
-        language: string;
-        category: string;
-        status: string;
-        body_text: string;
-        variables_schema: string[];
-        created_at: string;
+        member_role: RestaurantRole | null;
+        templates: Array<{
+          id: string;
+          name: string;
+          language: string;
+          category: string;
+          status: string;
+          bodyText: string;
+          variablesSchema: string[];
+          createdAt: string;
+        }>;
       }>(
         `
-        SELECT id, name, language, category, status, body_text, variables_schema, created_at
-        FROM public.message_templates
-        WHERE restaurant_id = $1
-        ORDER BY created_at DESC
+        SELECT
+          (
+            SELECT role
+            FROM public.restaurant_members
+            WHERE restaurant_id = $1 AND user_id = $2
+            LIMIT 1
+          ) AS member_role,
+          coalesce(
+            (
+              SELECT json_agg(
+                json_build_object(
+                  'id', sub.id,
+                  'name', sub.name,
+                  'language', sub.language,
+                  'category', sub.category,
+                  'status', sub.status,
+                  'bodyText', sub.body_text,
+                  'variablesSchema', sub.variables_schema,
+                  'createdAt', sub.created_at
+                )
+                ORDER BY sub.created_at DESC
+              )
+              FROM public.message_templates sub
+              WHERE sub.restaurant_id = $1
+            ),
+            '[]'::json
+          ) AS templates
         `,
-        [restaurantId],
+        [restaurantId, userId],
       );
-      return result.rows;
+
+      const row = result.rows[0];
+      assertTenantRole(row?.member_role);
+      return { templates: row?.templates ?? [] };
     });
 
-    res.json({
-      templates: templates.map((t) => ({
-        id: t.id,
-        name: t.name,
-        language: t.language,
-        category: t.category,
-        status: t.status,
-        bodyText: t.body_text,
-        variablesSchema: t.variables_schema,
-        createdAt: t.created_at,
-      })),
-    });
+    res.json(payload);
   }),
 );
 

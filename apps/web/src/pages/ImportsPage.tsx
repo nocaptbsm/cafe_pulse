@@ -2,7 +2,7 @@ import {
   STANDARD_IMPORT_FIELDS,
   type DatasetType,
   type StandardImportField,
-} from '@cafepulse/shared';
+} from '@cafepulse/shared/constants';
 import {
   AlertTriangle,
   CheckCircle2,
@@ -15,6 +15,11 @@ import {
 import React, { useCallback, useEffect, useState } from 'react';
 import { apiRequest, apiUpload, downloadAuthenticatedCsv } from '../lib/api';
 import { useAuth } from '../lib/auth';
+import {
+  fetchWithCache,
+  getCachedQueryData,
+  invalidateRestaurantCache,
+} from '../lib/cache';
 
 interface MappingProfile {
   id: string;
@@ -109,8 +114,21 @@ function triggerSampleCsvDownload(filename: string, content: string) {
 
 export function ImportsPage() {
   const { activeRestaurant, token, refreshProfile } = useAuth();
-  const [batches, setBatches] = useState<BatchItem[]>([]);
-  const [profiles, setProfiles] = useState<MappingProfile[]>([]);
+  const restaurantId = activeRestaurant?.id;
+  const [batches, setBatches] = useState<BatchItem[]>(
+    () =>
+      (restaurantId
+        ? getCachedQueryData<{ batches: BatchItem[] }>(`r:${restaurantId}:imports`)?.data.batches
+        : undefined) ?? [],
+  );
+  const [profiles, setProfiles] = useState<MappingProfile[]>(
+    () =>
+      (restaurantId
+        ? getCachedQueryData<{ profiles: MappingProfile[] }>(
+            `r:${restaurantId}:import-profiles`,
+          )?.data.profiles
+        : undefined) ?? [],
+  );
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [inspection, setInspection] = useState<InspectResponse | null>(null);
   const [datasetType, setDatasetType] = useState<DatasetType>('detailed_transactions');
@@ -129,20 +147,34 @@ export function ImportsPage() {
   const [error, setError] = useState<string | null>(null);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
 
-  const loadImportsData = useCallback(async () => {
-    if (!activeRestaurant || !token) return;
-    const [batchRes, profileRes] = await Promise.all([
-      apiRequest<{ batches: BatchItem[] }>(`/api/v1/restaurants/${activeRestaurant.id}/imports`, {
-        token,
-      }),
-      apiRequest<{ profiles: MappingProfile[] }>(
-        `/api/v1/restaurants/${activeRestaurant.id}/imports/profiles`,
-        { token },
-      ),
-    ]);
-    setBatches(batchRes.batches);
-    setProfiles(profileRes.profiles);
-  }, [activeRestaurant, token]);
+  const loadImportsData = useCallback(
+    async (force = false) => {
+      if (!activeRestaurant || !token) return;
+      const [batchRes, profileRes] = await Promise.all([
+        fetchWithCache(
+          `r:${activeRestaurant.id}:imports`,
+          () =>
+            apiRequest<{ batches: BatchItem[] }>(
+              `/api/v1/restaurants/${activeRestaurant.id}/imports`,
+              { token },
+            ),
+          { force, staleTimeMs: 30_000 },
+        ),
+        fetchWithCache(
+          `r:${activeRestaurant.id}:import-profiles`,
+          () =>
+            apiRequest<{ profiles: MappingProfile[] }>(
+              `/api/v1/restaurants/${activeRestaurant.id}/imports/profiles`,
+              { token },
+            ),
+          { force, staleTimeMs: 60_000 },
+        ),
+      ]);
+      setBatches(batchRes.batches);
+      setProfiles(profileRes.profiles);
+    },
+    [activeRestaurant, token],
+  );
 
   useEffect(() => {
     loadImportsData().catch((err) => {
@@ -253,7 +285,8 @@ export function ImportsPage() {
       setInspection(null);
       setSelectedFile(null);
       setSaveProfileName('');
-      await Promise.all([loadImportsData(), refreshProfile(token)]);
+      invalidateRestaurantCache(activeRestaurant.id);
+      await Promise.all([loadImportsData(true), refreshProfile(token)]);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Import confirmation failed');
     } finally {

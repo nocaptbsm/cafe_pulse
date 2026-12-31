@@ -1,12 +1,16 @@
 import { env } from './config/env.js';
-import { closeSharedPool } from './db/pool.js';
+import { closeSharedPool, getPool } from './db/pool.js';
 import { initQueue, stopQueue } from './services/queue.js';
 import { createApp } from './app.js';
 
 async function bootstrap() {
   try {
-    await initQueue();
-    console.log('[queue] pg-boss persistent worker initialized');
+    await Promise.all([
+      getPool().query('SELECT 1'),
+      initQueue().then(() => {
+        console.log('[queue] pg-boss persistent worker initialized');
+      }),
+    ]);
   } catch (err) {
     console.warn('[queue] pg-boss failed to start (run npm run db:migrate first if schema missing):', err);
   }

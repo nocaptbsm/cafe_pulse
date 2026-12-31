@@ -3,11 +3,17 @@ import {
   type RestaurantRole,
   type RfmThresholdConfig,
   type WhatsAppProviderMode,
-} from '@cafepulse/shared';
+} from '@cafepulse/shared/constants';
 import { MessageSquare, Shield, Trash2, UserPlus } from 'lucide-react';
 import React, { useCallback, useEffect, useState } from 'react';
+import { PageSkeleton } from '../components/PageSkeleton';
 import { apiRequest } from '../lib/api';
 import { useAuth } from '../lib/auth';
+import {
+  fetchWithCache,
+  getCachedQueryData,
+  invalidateRestaurantCache,
+} from '../lib/cache';
 
 interface RestaurantDetails {
   id: string;
@@ -51,70 +57,116 @@ export function SettingsPage() {
   const { activeRestaurant, token, refreshProfile } = useAuth();
   const [activeTab, setActiveTab] = useState<'workspace' | 'whatsapp'>('workspace');
 
-  const [details, setDetails] = useState<RestaurantDetails | null>(null);
-  const [members, setMembers] = useState<MemberItem[]>([]);
-  const [name, setName] = useState('');
-  const [cooldown, setCooldown] = useState(72);
-  const [winbackDays, setWinbackDays] = useState(21);
+  const restaurantId = activeRestaurant?.id;
+  const cachedRest = restaurantId
+    ? getCachedQueryData<{ restaurant: RestaurantDetails }>(`r:${restaurantId}:settings`)?.data
+        .restaurant
+    : undefined;
+  const cachedMembers = restaurantId
+    ? getCachedQueryData<{ members: MemberItem[] }>(`r:${restaurantId}:members`)?.data.members
+    : undefined;
+  const cachedWa = restaurantId
+    ? getCachedQueryData<{ whatsapp: WhatsAppAccountState }>(`r:${restaurantId}:whatsapp`)?.data
+        .whatsapp
+    : undefined;
+  const cachedTpls = restaurantId
+    ? getCachedQueryData<{ templates: TemplateItem[] }>(`r:${restaurantId}:whatsapp-templates`)
+        ?.data.templates
+    : undefined;
+
+  const [details, setDetails] = useState<RestaurantDetails | null>(() => cachedRest ?? null);
+  const [members, setMembers] = useState<MemberItem[]>(() => cachedMembers ?? []);
+  const [name, setName] = useState(() => cachedRest?.name ?? '');
+  const [cooldown, setCooldown] = useState(() => cachedRest?.messagingCooldownHours ?? 72);
+  const [winbackDays, setWinbackDays] = useState(
+    () => cachedRest?.rfmConfig.inactivityWinbackDays ?? 21,
+  );
   const [inviteEmail, setInviteEmail] = useState('');
   const [inviteRole, setInviteRole] = useState<RestaurantRole>('staff');
 
-  const [waAccount, setWaAccount] = useState<WhatsAppAccountState>({
-    providerMode: 'mock',
-    connectionStatus: 'not_configured',
-  });
-  const [waMode, setWaMode] = useState<WhatsAppProviderMode>('mock');
-  const [wabaId, setWabaId] = useState('');
-  const [phoneNumberId, setPhoneNumberId] = useState('');
+  const [waAccount, setWaAccount] = useState<WhatsAppAccountState>(
+    () =>
+      cachedWa ?? {
+        providerMode: 'mock',
+        connectionStatus: 'not_configured',
+      },
+  );
+  const [waMode, setWaMode] = useState<WhatsAppProviderMode>(
+    () => cachedWa?.providerMode ?? 'mock',
+  );
+  const [wabaId, setWabaId] = useState(() => cachedWa?.wabaId ?? '');
+  const [phoneNumberId, setPhoneNumberId] = useState(() => cachedWa?.phoneNumberId ?? '');
   const [accessToken, setAccessToken] = useState('');
   const [verifyToken, setVerifyToken] = useState('');
-  const [templates, setTemplates] = useState<TemplateItem[]>([]);
+  const [templates, setTemplates] = useState<TemplateItem[]>(() => cachedTpls ?? []);
   const [tplName, setTplName] = useState('');
   const [tplBody, setTplBody] = useState(
     'Hey {{1}}! Enjoy a fresh coffee at {{2}} with code {{3}}.',
   );
-  const [testTemplateId, setTestTemplateId] = useState('');
+  const [testTemplateId, setTestTemplateId] = useState(() => cachedTpls?.[0]?.id ?? '');
   const [testPhone, setTestPhone] = useState('');
 
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
-  const loadSettings = useCallback(async () => {
-    if (!activeRestaurant || !token) return;
-    const [restRes, memRes, waRes, tplRes] = await Promise.all([
-      apiRequest<{ restaurant: RestaurantDetails }>(
-        `/api/v1/restaurants/${activeRestaurant.id}`,
-        { token },
-      ),
-      apiRequest<{ members: MemberItem[] }>(
-        `/api/v1/restaurants/${activeRestaurant.id}/members`,
-        { token },
-      ),
-      apiRequest<{ whatsapp: WhatsAppAccountState }>(
-        `/api/v1/restaurants/${activeRestaurant.id}/whatsapp`,
-        { token },
-      ),
-      apiRequest<{ templates: TemplateItem[] }>(
-        `/api/v1/restaurants/${activeRestaurant.id}/whatsapp/templates`,
-        { token },
-      ),
-    ]);
-    setDetails(restRes.restaurant);
-    setName(restRes.restaurant.name);
-    setCooldown(restRes.restaurant.messagingCooldownHours);
-    setWinbackDays(restRes.restaurant.rfmConfig.inactivityWinbackDays);
-    setMembers(memRes.members);
+  const loadSettings = useCallback(
+    async (force = false) => {
+      if (!activeRestaurant || !token) return;
+      const rid = activeRestaurant.id;
+      const [restRes, memRes, waRes, tplRes] = await Promise.all([
+        fetchWithCache(
+          `r:${rid}:settings`,
+          () =>
+            apiRequest<{ restaurant: RestaurantDetails }>(`/api/v1/restaurants/${rid}`, {
+              token,
+            }),
+          { force, staleTimeMs: 30_000 },
+        ),
+        fetchWithCache(
+          `r:${rid}:members`,
+          () =>
+            apiRequest<{ members: MemberItem[] }>(`/api/v1/restaurants/${rid}/members`, {
+              token,
+            }),
+          { force, staleTimeMs: 30_000 },
+        ),
+        fetchWithCache(
+          `r:${rid}:whatsapp`,
+          () =>
+            apiRequest<{ whatsapp: WhatsAppAccountState }>(
+              `/api/v1/restaurants/${rid}/whatsapp`,
+              { token },
+            ),
+          { force, staleTimeMs: 60_000 },
+        ),
+        fetchWithCache(
+          `r:${rid}:whatsapp-templates`,
+          () =>
+            apiRequest<{ templates: TemplateItem[] }>(
+              `/api/v1/restaurants/${rid}/whatsapp/templates`,
+              { token },
+            ),
+          { force, staleTimeMs: 60_000 },
+        ),
+      ]);
+      setDetails(restRes.restaurant);
+      setName(restRes.restaurant.name);
+      setCooldown(restRes.restaurant.messagingCooldownHours);
+      setWinbackDays(restRes.restaurant.rfmConfig.inactivityWinbackDays);
+      setMembers(memRes.members);
 
-    setWaAccount(waRes.whatsapp);
-    setWaMode(waRes.whatsapp.providerMode);
-    setWabaId(waRes.whatsapp.wabaId ?? '');
-    setPhoneNumberId(waRes.whatsapp.phoneNumberId ?? '');
+      setWaAccount(waRes.whatsapp);
+      setWaMode(waRes.whatsapp.providerMode);
+      setWabaId(waRes.whatsapp.wabaId ?? '');
+      setPhoneNumberId(waRes.whatsapp.phoneNumberId ?? '');
 
-    setTemplates(tplRes.templates);
-    if (tplRes.templates.length > 0 && !testTemplateId) {
-      setTestTemplateId(tplRes.templates[0]!.id);
-    }
-  }, [activeRestaurant, token, testTemplateId]);
+      setTemplates(tplRes.templates);
+      if (tplRes.templates.length > 0 && !testTemplateId) {
+        setTestTemplateId(tplRes.templates[0]!.id);
+      }
+    },
+    [activeRestaurant, token, testTemplateId],
+  );
 
   useEffect(() => {
     setError(null);
@@ -143,7 +195,8 @@ export function SettingsPage() {
           },
         },
       });
-      await Promise.all([loadSettings(), refreshProfile(token)]);
+      invalidateRestaurantCache(details.id);
+      await Promise.all([loadSettings(true), refreshProfile(token)]);
       setStatusMessage('Workspace settings saved.');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to save settings');
@@ -162,7 +215,8 @@ export function SettingsPage() {
         body: { email: inviteEmail, role: inviteRole },
       });
       setInviteEmail('');
-      await loadSettings();
+      invalidateRestaurantCache(details.id);
+      await loadSettings(true);
       setStatusMessage('Team member added to workspace.');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to add member');
@@ -178,7 +232,8 @@ export function SettingsPage() {
         method: 'DELETE',
         token,
       });
-      await loadSettings();
+      invalidateRestaurantCache(details.id);
+      await loadSettings(true);
       setStatusMessage('Member removed.');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to remove member');
@@ -224,7 +279,8 @@ export function SettingsPage() {
         },
       });
       setAccessToken('');
-      await loadSettings();
+      invalidateRestaurantCache(details.id);
+      await loadSettings(true);
       setStatusMessage(
         waMode === 'mock'
           ? 'WhatsApp Sandbox connected and default approved templates seeded.'
@@ -251,7 +307,8 @@ export function SettingsPage() {
         },
       });
       setTplName('');
-      await loadSettings();
+      invalidateRestaurantCache(details.id);
+      await loadSettings(true);
       setStatusMessage('WhatsApp template created.');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to create template');
@@ -283,7 +340,7 @@ export function SettingsPage() {
   }
 
   if (!details) {
-    return <div className="text-sm text-[#7B6859]">Loading workspace settings...</div>;
+    return <PageSkeleton cards={2} rows={4} />;
   }
 
   return (
