@@ -42,15 +42,24 @@ npm run dev
 - Frontend: `http://localhost:5173`
 - Backend API: `http://localhost:4000`
 
-### Switching to Supabase + Meta Cloud Production
+### Switching to Supabase + Vercel + Render in Production
 
-1. Apply `supabase/migrations/0001` through `0005` to your Supabase PostgreSQL instance (do **not** apply `supabase/local-dev/0000_auth_shim.sql` on Supabase).
-2. Configure production `.env`:
-   - `AUTH_MODE=supabase` and `VITE_AUTH_MODE=supabase`
-   - `DATABASE_URL`, `SUPABASE_URL`, `SUPABASE_JWT_SECRET`, `VITE_SUPABASE_URL`, `VITE_SUPABASE_ANON_KEY`
-   - Secure `ENCRYPTION_KEY`, `JWT_SECRET`, and `META_APP_SECRET`
-   - `PLATFORM_ADMIN_EMAILS=founder@yourcompany.com`
-3. Deploy `apps/web` to Vercel and `apps/api` to Render (with Meta webhook pointing to `https://<api-domain>/api/v1/webhooks/whatsapp`).
+Because CafePulse runs a long-lived `pg-boss` worker for scheduled WhatsApp campaigns and hourly lifecycle automations (plus 15 MB spreadsheet uploads), deploy the **frontend on Vercel**, the **backend API + worker on Render** (using [render.yaml](render.yaml)), and **PostgreSQL + Auth on Supabase**:
+
+1. **Supabase (Database & Auth):**
+   - Run `supabase/migrations/0001` through `0005` in Supabase SQL Editor (or via `DATABASE_URL=... npm run db:migrate`). Do **not** apply `supabase/local-dev/0000_auth_shim.sql` on Supabase.
+   - Copy your Project URL, Anon Key, JWT Secret, and Pooled Postgres Connection String (`DATABASE_URL`).
+2. **Render (Backend API + `pg-boss` Worker):**
+   - Create a Blueprint or Web Service from `nocaptbsm/cafe_pulse` using `render.yaml`.
+   - Set `DATABASE_URL`, `SUPABASE_URL`, `SUPABASE_JWT_SECRET`, `CORS_ORIGIN` (your Vercel URL), `PLATFORM_ADMIN_EMAILS`, and `META_APP_SECRET` (when enabling live WhatsApp Cloud API).
+3. **Vercel (Frontend SPA):**
+   - Import `nocaptbsm/cafe_pulse` on Vercel leaving **Root Directory** as `.` (repo root — configured automatically by `vercel.json`).
+   - Add Environment Variables on Vercel:
+     - `VITE_API_URL=https://<your-render-service>.onrender.com`
+     - `VITE_AUTH_MODE=supabase`
+     - `VITE_SUPABASE_URL=https://<your-project>.supabase.co`
+     - `VITE_SUPABASE_ANON_KEY=<your-anon-key>`
+   - Deploy. `vercel.json` builds `@cafepulse/shared` and `@cafepulse/web` into `apps/web/dist` and handles SPA route rewrites cleanly.
 
 ## Verification
 

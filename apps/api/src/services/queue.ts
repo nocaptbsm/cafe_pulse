@@ -1,6 +1,6 @@
 import { PgBoss } from 'pg-boss';
 import { env } from '../config/env.js';
-import { withSystemContext } from '../db/pool.js';
+import { getPgSslConfig, withSystemContext } from '../db/pool.js';
 import { evaluateAutomationsForRestaurant } from './automationEngine.js';
 import { dispatchCampaignMessages, processQueuedMessageLog } from './messageDispatcher.js';
 
@@ -15,6 +15,7 @@ export async function initQueue(): Promise<PgBoss> {
 
   const boss = new PgBoss({
     connectionString: env.DATABASE_URL,
+    ssl: getPgSslConfig(env.DATABASE_URL),
   });
 
   boss.on('error', (err) => {

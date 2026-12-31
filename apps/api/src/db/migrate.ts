@@ -2,9 +2,13 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { Pool } from 'pg';
 import { env } from '../config/env.js';
+import { getPgSslConfig } from './pool.js';
 
 export async function runMigrations(databaseUrl: string = env.DATABASE_URL): Promise<string[]> {
-  const pool = new Pool({ connectionString: databaseUrl });
+  const pool = new Pool({
+    connectionString: databaseUrl,
+    ssl: getPgSslConfig(databaseUrl),
+  });
   const appliedNow: string[] = [];
 
   try {

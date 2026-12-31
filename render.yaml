@@ -1,0 +1,32 @@
+services:
+  - type: web
+    name: cafepulse-api
+    runtime: node
+    plan: starter
+    buildCommand: npm install && npm run build --workspace=@cafepulse/shared && npm run build --workspace=@cafepulse/api
+    preDeployCommand: npm run db:migrate --workspace=@cafepulse/api
+    startCommand: npm run start --workspace=@cafepulse/api
+    healthCheckPath: /api/v1/health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: AUTH_MODE
+        value: supabase
+      - key: WHATSAPP_PROVIDER_MODE
+        value: mock
+      - key: DATABASE_URL
+        sync: false
+      - key: CORS_ORIGIN
+        sync: false
+      - key: SUPABASE_URL
+        sync: false
+      - key: SUPABASE_JWT_SECRET
+        sync: false
+      - key: ENCRYPTION_KEY
+        generateValue: true
+      - key: JWT_SECRET
+        generateValue: true
+      - key: META_APP_SECRET
+        sync: false
+      - key: PLATFORM_ADMIN_EMAILS
+        sync: false

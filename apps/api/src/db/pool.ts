@@ -3,9 +3,23 @@ import { env } from '../config/env.js';
 
 let sharedPool: Pool | null = null;
 
+export function getPgSslConfig(databaseUrl: string): { rejectUnauthorized: boolean } | undefined {
+  const isLocal =
+    databaseUrl.includes('localhost') ||
+    databaseUrl.includes('127.0.0.1') ||
+    databaseUrl.includes('::1');
+  if (isLocal && !databaseUrl.includes('sslmode=require')) {
+    return undefined;
+  }
+  return { rejectUnauthorized: false };
+}
+
 export function getPool(databaseUrl = env.DATABASE_URL): Pool {
   if (!sharedPool || databaseUrl !== env.DATABASE_URL) {
-    const pool = new Pool({ connectionString: databaseUrl });
+    const pool = new Pool({
+      connectionString: databaseUrl,
+      ssl: getPgSslConfig(databaseUrl),
+    });
     if (databaseUrl === env.DATABASE_URL) {
       sharedPool = pool;
     }
