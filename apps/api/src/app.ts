@@ -10,6 +10,7 @@ import { authRouter } from './routes/auth.js';
 import { automationsRouter } from './routes/automations.js';
 import { campaignsRouter } from './routes/campaigns.js';
 import { couponsRouter } from './routes/coupons.js';
+import { cronRouter } from './routes/cron.js';
 import { customersRouter } from './routes/customers.js';
 import { dashboardRouter } from './routes/dashboard.js';
 import { healthRouter } from './routes/health.js';
@@ -75,6 +76,7 @@ export function createApp() {
 
   app.use('/health', healthRouter);
   app.use('/api/v1/health', healthRouter);
+  app.use('/api/v1/internal/cron', cronRouter);
   app.use('/api/v1/webhooks', webhooksRouter);
   app.use('/api/v1/auth', authRouter);
   app.use('/api/v1/admin', adminRouter);

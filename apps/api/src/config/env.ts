@@ -29,6 +29,7 @@ const envSchema = z.object({
   META_GRAPH_API_VERSION: z.string().default('v22.0'),
   META_APP_SECRET: z.string().optional().default(''),
   PLATFORM_ADMIN_EMAILS: z.string().optional().default(''),
+  CRON_SECRET: z.string().optional().default(''),
 });
 
 export interface AppEnv {
@@ -45,6 +46,7 @@ export interface AppEnv {
   META_GRAPH_API_VERSION: string;
   META_APP_SECRET: string;
   PLATFORM_ADMIN_EMAILS: string;
+  CRON_SECRET: string;
   REPO_ROOT: string;
 }
 
