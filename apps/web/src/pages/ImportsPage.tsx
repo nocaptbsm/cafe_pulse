@@ -275,6 +275,34 @@ export function ImportsPage() {
           <button
             type="button"
             onClick={() =>
+              void downloadAuthenticatedCsv(
+                `/api/v1/restaurants/${activeRestaurant!.id}/imports/sample.xlsx?kind=transactions`,
+                'cafepulse_pos_transactions_sample.xlsx',
+                token,
+              )
+            }
+            className="inline-flex items-center gap-1.5 rounded-xl bg-[#2C1E16] px-3.5 py-2 text-xs font-semibold text-[#FAF7F2] hover:bg-[#3F2C21]"
+          >
+            <Download className="h-3.5 w-3.5" />
+            Sample POS (.xlsx)
+          </button>
+          <button
+            type="button"
+            onClick={() =>
+              void downloadAuthenticatedCsv(
+                `/api/v1/restaurants/${activeRestaurant!.id}/imports/sample.xlsx?kind=basic`,
+                'cafepulse_basic_customers_sample.xlsx',
+                token,
+              )
+            }
+            className="inline-flex items-center gap-1.5 rounded-xl border border-[#DFD3C3] bg-white px-3 py-2 text-xs font-semibold text-[#5C4B3E] hover:bg-[#FAF7F2]"
+          >
+            <Download className="h-3.5 w-3.5" />
+            Sample Customers (.xlsx)
+          </button>
+          <button
+            type="button"
+            onClick={() =>
               triggerSampleCsvDownload(
                 'sample_pos_transactions.csv',
                 [
@@ -289,24 +317,7 @@ export function ImportsPage() {
             className="inline-flex items-center gap-1.5 rounded-xl border border-[#DFD3C3] bg-white px-3 py-2 text-xs font-semibold text-[#5C4B3E] hover:bg-[#FAF7F2]"
           >
             <Download className="h-3.5 w-3.5" />
-            Sample POS CSV
-          </button>
-          <button
-            type="button"
-            onClick={() =>
-              triggerSampleCsvDownload(
-                'sample_basic_customers.csv',
-                [
-                  'Customer_ID,Customer_Name,Phone,Birthday',
-                  'C001,Meera Kapoor,9822001122,1995-12-31',
-                  'C002,Kabir Singh,9833112233,1992-07-08',
-                ].join('\n'),
-              )
-            }
-            className="inline-flex items-center gap-1.5 rounded-xl border border-[#DFD3C3] bg-white px-3 py-2 text-xs font-semibold text-[#5C4B3E] hover:bg-[#FAF7F2]"
-          >
-            <Download className="h-3.5 w-3.5" />
-            Sample Customer List
+            Sample POS (.csv)
           </button>
         </div>
       </div>
@@ -342,7 +353,7 @@ export function ImportsPage() {
           </span>
           <input
             type="file"
-            accept=".csv,.xlsx,.tsv"
+            accept=".csv,.xlsx,.xlsv,.tsv"
             className="hidden"
             onChange={(e) => {
               const f = e.target.files?.[0];

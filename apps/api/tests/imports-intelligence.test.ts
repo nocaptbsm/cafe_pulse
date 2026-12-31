@@ -275,4 +275,67 @@ describe('Phase 2 & 3: Smart Imports, Consent Safeguards & Customer Intelligence
       .set('Authorization', `Bearer ${otherOwner.token}`)
       .expect(403);
   });
+
+  it('generates downloadable sample POS and basic XLSX workbooks with validation preview cases', async () => {
+    const owner = await registerCafeOwner('samples@cafe.in', 'Sample Brews');
+
+    const posRes = await request(app)
+      .get(`/api/v1/restaurants/${owner.restaurantId}/imports/sample.xlsx?kind=transactions`)
+      .set('Authorization', `Bearer ${owner.token}`)
+      .responseType('arraybuffer')
+      .expect(200);
+
+    const posBuffer = Buffer.from(posRes.body);
+    expect(posBuffer.subarray(0, 2).toString()).toBe('PK');
+
+    // Verify sample POS workbook works under .xlsx and .xlsv extension alike
+    const inspectPos = await request(app)
+      .post(`/api/v1/restaurants/${owner.restaurantId}/imports/inspect`)
+      .set('Authorization', `Bearer ${owner.token}`)
+      .attach('file', posBuffer, 'cafepulse_pos_transactions_sample.xlsv')
+      .expect(200);
+
+    expect(inspectPos.body.detectedDatasetType).toBe('detailed_transactions');
+    expect(inspectPos.body.totalRows).toBe(11);
+
+    const prevPos = await request(app)
+      .post(`/api/v1/restaurants/${owner.restaurantId}/imports/preview`)
+      .set('Authorization', `Bearer ${owner.token}`)
+      .field('datasetType', 'detailed_transactions')
+      .field('columnMapping', JSON.stringify(inspectPos.body.suggestedMapping))
+      .attach('file', posBuffer, 'cafepulse_pos_transactions_sample.xlsx')
+      .expect(201);
+
+    expect(prevPos.body.batch.validRows).toBe(7);
+    expect(prevPos.body.batch.warningRows).toBe(1);
+    expect(prevPos.body.batch.errorRows).toBe(2);
+    expect(prevPos.body.batch.skippedDuplicateRows).toBe(1);
+
+    const confirmPos = await request(app)
+      .post(`/api/v1/restaurants/${owner.restaurantId}/imports/${prevPos.body.batch.id}/confirm`)
+      .set('Authorization', `Bearer ${owner.token}`)
+      .send({
+        consentPosture: 'opted_in',
+        consentSource: 'Sample POS billing opt-in checkbox',
+      })
+      .expect(200);
+
+    expect(confirmPos.body.importedCustomersCount).toBe(5);
+    expect(confirmPos.body.importedOrdersCount).toBe(8);
+
+    const basicRes = await request(app)
+      .get(`/api/v1/restaurants/${owner.restaurantId}/imports/sample.xlsx?kind=basic`)
+      .set('Authorization', `Bearer ${owner.token}`)
+      .responseType('arraybuffer')
+      .expect(200);
+
+    const basicInspect = await request(app)
+      .post(`/api/v1/restaurants/${owner.restaurantId}/imports/inspect`)
+      .set('Authorization', `Bearer ${owner.token}`)
+      .attach('file', Buffer.from(basicRes.body), 'cafepulse_basic_customers_sample.xlsx')
+      .expect(200);
+
+    expect(basicInspect.body.detectedDatasetType).toBe('basic_customers');
+    expect(basicInspect.body.totalRows).toBe(6);
+  });
 });

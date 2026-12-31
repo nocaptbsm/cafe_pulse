@@ -67,7 +67,9 @@ export async function parseSpreadsheetBuffer(
     return { headers, rows };
   }
 
-  if (ext === '.xlsx') {
+  const isZipOoxml = buffer.length >= 2 && buffer[0] === 0x50 && buffer[1] === 0x4b;
+
+  if (ext === '.xlsx' || (ext === '.xlsv' && isZipOoxml)) {
     const workbook = new ExcelJS.Workbook();
     await workbook.xlsx.load(buffer as unknown as Parameters<typeof workbook.xlsx.load>[0]);
     const sheet = workbook.worksheets[0];

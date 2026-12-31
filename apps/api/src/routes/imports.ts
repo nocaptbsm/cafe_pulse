@@ -18,6 +18,10 @@ import {
   stageImportPreview,
   type DateFormatPreference,
 } from '../services/importEngine.js';
+import {
+  buildSampleWorkbookBuffer,
+  type SampleWorkbookKind,
+} from '../services/sampleWorkbooks.js';
 
 export const importsRouter = Router({ mergeParams: true });
 
@@ -111,6 +115,27 @@ importsRouter.get(
         completedAt: b.completed_at,
       })),
     });
+  }),
+);
+
+importsRouter.get(
+  '/sample.xlsx',
+  requireAuth,
+  requireRestaurantMember(),
+  asyncHandler(async (req, res) => {
+    const kind: SampleWorkbookKind = req.query.kind === 'basic' ? 'basic' : 'transactions';
+    const buffer = await buildSampleWorkbookBuffer(kind);
+    const filename =
+      kind === 'basic'
+        ? 'cafepulse_basic_customers_sample.xlsx'
+        : 'cafepulse_pos_transactions_sample.xlsx';
+
+    res.setHeader(
+      'Content-Type',
+      'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    );
+    res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+    res.send(buffer);
   }),
 );
 
