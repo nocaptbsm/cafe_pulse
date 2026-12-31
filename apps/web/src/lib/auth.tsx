@@ -31,7 +31,11 @@ interface AuthContextValue {
   setActiveRestaurantId: (id: string) => void;
   refreshProfile: (overrideToken?: string | null) => Promise<void>;
   login: (email: string, password: string) => Promise<void>;
-  register: (email: string, password: string, fullName: string) => Promise<void>;
+  register: (
+    email: string,
+    password: string,
+    fullName: string,
+  ) => Promise<{ requiresEmailConfirmation: boolean }>;
   logout: () => Promise<void>;
 }
 
@@ -87,6 +91,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
   useEffect(() => {
     let cancelled = false;
+    let unsubscribeAuth: (() => void) | undefined;
 
     async function bootstrap() {
       try {
@@ -101,6 +106,22 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         if (cfg.authMode === 'supabase') {
           const sb = getSupabaseClient();
           if (sb) {
+            const { data: sub } = sb.auth.onAuthStateChange((_event, session) => {
+              if (cancelled) return;
+              const nextToken = session?.access_token ?? null;
+              if (nextToken) {
+                localStorage.setItem(TOKEN_STORAGE_KEY, nextToken);
+                setToken(nextToken);
+                void refreshProfile(nextToken).catch(() => {});
+              } else {
+                localStorage.removeItem(TOKEN_STORAGE_KEY);
+                setToken(null);
+                setUser(null);
+                setRestaurants([]);
+              }
+            });
+            unsubscribeAuth = () => sub.subscription.unsubscribe();
+
             const { data } = await sb.auth.getSession();
             initialToken = data.session?.access_token ?? null;
             if (initialToken) {
@@ -132,8 +153,11 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     void bootstrap();
     return () => {
       cancelled = true;
+      unsubscribeAuth?.();
     };
-  }, [refreshProfile]);
+    // Run bootstrap once on mount; session updates flow through onAuthStateChange or login/register.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   const login = useCallback(
     async (email: string, password: string) => {
@@ -165,7 +189,11 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   );
 
   const register = useCallback(
-    async (email: string, password: string, fullName: string) => {
+    async (
+      email: string,
+      password: string,
+      fullName: string,
+    ): Promise<{ requiresEmailConfirmation: boolean }> => {
       if (authMode === 'supabase') {
         const sb = getSupabaseClient();
         if (!sb) {
@@ -174,19 +202,22 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         const { data, error } = await sb.auth.signUp({
           email,
           password,
-          options: { data: { full_name: fullName } },
+          options: {
+            data: { full_name: fullName },
+            emailRedirectTo: window.location.origin,
+          },
         });
         if (error) {
           throw new Error(error.message);
         }
         if (!data.session) {
-          throw new Error('Please verify your email in Supabase before signing in.');
+          return { requiresEmailConfirmation: true };
         }
         const accessToken = data.session.access_token;
         localStorage.setItem(TOKEN_STORAGE_KEY, accessToken);
         setToken(accessToken);
         await refreshProfile(accessToken);
-        return;
+        return { requiresEmailConfirmation: false };
       }
 
       const data = await apiRequest<{ accessToken: string }>('/api/v1/auth/register', {
@@ -196,6 +227,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       localStorage.setItem(TOKEN_STORAGE_KEY, data.accessToken);
       setToken(data.accessToken);
       await refreshProfile(data.accessToken);
+      return { requiresEmailConfirmation: false };
     },
     [authMode, refreshProfile],
   );

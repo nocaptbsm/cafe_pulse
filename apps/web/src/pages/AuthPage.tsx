@@ -9,17 +9,25 @@ export function AuthPage() {
   const [password, setPassword] = useState('');
   const [fullName, setFullName] = useState('');
   const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
     setError(null);
+    setNotice(null);
     setSubmitting(true);
     try {
       if (mode === 'login') {
         await login(email, password);
       } else {
-        await register(email, password, fullName);
+        const res = await register(email, password, fullName);
+        if (res.requiresEmailConfirmation) {
+          setNotice(
+            'Account created! Check your email inbox for the Supabase confirmation link, then sign in.',
+          );
+          setMode('login');
+        }
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Authentication failed');
@@ -110,6 +118,12 @@ export function AuthPage() {
               ? 'Create an owner account to set up your first cafe.'
               : 'Sign in to manage customer insights and retention campaigns.'}
           </p>
+
+          {notice && (
+            <div className="mb-4 rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-900">
+              {notice}
+            </div>
+          )}
 
           {error && (
             <div className="mb-4 rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-800">
