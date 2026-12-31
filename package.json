@@ -1,0 +1,23 @@
+{
+  "name": "cafepulse",
+  "version": "0.1.0",
+  "private": true,
+  "description": "CafePulse — Customer intelligence, retention CRM, and consent-first WhatsApp marketing automation for cafes",
+  "workspaces": [
+    "apps/*",
+    "packages/*"
+  ],
+  "scripts": {
+    "dev": "concurrently -n api,web -c cyan,magenta \"npm run dev --workspace=@cafepulse/api\" \"npm run dev --workspace=@cafepulse/web\"",
+    "dev:api": "npm run dev --workspace=@cafepulse/api",
+    "dev:web": "npm run dev --workspace=@cafepulse/web",
+    "build": "npm run build --workspace=@cafepulse/shared && npm run build --workspace=@cafepulse/api && npm run build --workspace=@cafepulse/web",
+    "typecheck": "npm run typecheck --workspace=@cafepulse/shared && npm run typecheck --workspace=@cafepulse/api && npm run typecheck --workspace=@cafepulse/web",
+    "test": "npm run test --workspace=@cafepulse/shared && npm run test --workspace=@cafepulse/api",
+    "db:migrate": "npm run db:migrate --workspace=@cafepulse/api"
+  },
+  "devDependencies": {
+    "concurrently": "^9.1.2",
+    "typescript": "^5.8.2"
+  }
+}
